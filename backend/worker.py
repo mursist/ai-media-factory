@@ -37,15 +37,15 @@ def run_task(agent,title,platform,language,context=None):
                 raise
             print(f"Groq quota reached; retry in {delay:.0f}s", flush=True)
             time.sleep(delay)
-        if not content or not content.strip():
-            raise RuntimeError("Empty model response")
-        return content[:20000]
+    if not content or not content.strip():
+        raise RuntimeError("Empty model response")
+    return content[:20000]
 
 def tick():
     if os.environ.get("WORKER_ENABLED")!="true" or not os.environ.get("LLM_API_KEY") or not os.environ.get("LLM_MODEL"):
         return False
     with psycopg.connect() as conn:
-        conn.execute("UPDATE jobs SET status='failed',result='Worker lease expired; review before retry',finished_at=now() WHERE status='running' AND started_at < now()-interval '10 minutes'")
+        conn.execute("UPDATE jobs SET status='failed',result='Worker lease expired; review before retry',finished_at=now() WHERE status='running' AND started_at < now()-interval '20 minutes'")
         if conn.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:
             return False
         job=conn.execute("""SELECT j.id,j.agent,c.title,c.platform,coalesce(ch.language,'English') FROM jobs j JOIN contents c ON c.id=j.content_id LEFT JOIN channels ch ON ch.id=c.channel_id WHERE j.status='queued' ORDER BY j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
