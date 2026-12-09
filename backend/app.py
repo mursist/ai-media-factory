@@ -36,6 +36,17 @@ async def lifespan(app):
           id BIGSERIAL PRIMARY KEY, title VARCHAR(200) NOT NULL,
           platform VARCHAR(30) NOT NULL, stage VARCHAR(30) NOT NULL DEFAULT 'Fikir',
           created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS channels (
+          id BIGSERIAL PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE,
+          platform VARCHAR(30) NOT NULL, language VARCHAR(40) NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+        conn.execute("ALTER TABLE contents ADD COLUMN IF NOT EXISTS channel_id BIGINT REFERENCES channels(id)")
+        conn.execute("ALTER TABLE contents ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ")
+        conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
+          id BIGSERIAL PRIMARY KEY, content_id BIGINT NOT NULL REFERENCES contents(id),
+          agent VARCHAR(20) NOT NULL, status VARCHAR(20) NOT NULL DEFAULT 'queued',
+          result TEXT, created_at TIMESTAMPTZ DEFAULT now(), finished_at TIMESTAMPTZ)""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_active ON jobs(content_id,agent) WHERE status IN ('queued','running')")
     yield
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -50,7 +61,16 @@ def health():
 def dashboard(token: str = Depends(auth)):
     with psycopg.connect() as conn:
         rows = conn.execute("SELECT id,title,platform,stage FROM contents ORDER BY id DESC").fetchall()
-    agents = "".join(f"<article><b>{name}</b><p>{role}</p><small>Entegrasyon bekliyor</small></article>" for name,role in AGENTS)
+        channels = conn.execute("SELECT id,name,platform,language FROM channels ORDER BY name").fetchall()
+        jobs = conn.execute("SELECT j.id,c.title,j.agent,j.status,j.result FROM jobs j JOIN contents c ON c.id=j.content_id ORDER BY j.id DESC LIMIT 50").fetchall()
+        calendar = conn.execute("SELECT title,platform,scheduled_at FROM contents WHERE scheduled_at IS NOT NULL ORDER BY scheduled_at").fetchall()
+    agents = "".join(f"<article><b>{name}</b><p>{role}</p><small>{sum(1 for j in jobs if j[2]==name and j[3]=='queued')} bekleyen görev (son 50)</small></article>" for name,role in AGENTS)
+    channel_options = '<option value="">Kanal seçilmedi</option>' + "".join(f'<option value="{i}">{escape(n)} · {escape(p)}</option>' for i,n,p,l in channels)
+    channel_cards = "".join(f"<article><b>{escape(n)}</b><p>{escape(p)} · {escape(l)}</p></article>" for i,n,p,l in channels)
+    content_options = "".join(f'<option value="{i}">{escape(t)}</option>' for i,t,p,st in rows)
+    agent_options = "".join(f"<option>{n}</option>" for n,role in AGENTS)
+    job_cards = "".join(f'<article><b>#{i} · {escape(a)} · {escape(st)}</b><p>{escape(t)}</p><p>{escape(res or "")}</p>' + (f'<form method="post" action="/jobs/{i}/cancel"><input type="hidden" name="token" value="{token}"><button>İptal et</button></form>' if st=="queued" else "") + "</article>" for i,t,a,st,res in jobs)
+    calendar_cards = "".join(f"<article><b>{escape(t)}</b><p>{escape(p)} · {dt.isoformat()}</p></article>" for t,p,dt in calendar)
     columns = ""
     for stage in STAGES:
         cards = ""
@@ -62,16 +82,23 @@ def dashboard(token: str = Depends(auth)):
     platforms = "".join(f"<option>{p}</option>" for p in PLATFORMS)
     return f"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Media Factory</title><style>
     *{{box-sizing:border-box}}body{{margin:0;background:#101827;color:#e8edf7;font:15px system-ui}}header,main{{padding:24px;max-width:1500px;margin:auto}}header{{border-bottom:1px solid #34435a}}h1{{margin:0;color:#a5f3cf}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}}article,.column{{background:#1c293d;border:1px solid #34435a;padding:14px;border-radius:12px}}article{{margin-bottom:10px}}small{{color:#b9c8da}}.board{{display:flex;gap:12px;overflow:auto;padding-bottom:15px}}.column{{min-width:220px}}input,select,button{{padding:10px;margin:4px;border-radius:6px;border:1px solid #63758e;max-width:100%}}button{{background:#a5f3cf;color:#142034;cursor:pointer}}p{{overflow-wrap:anywhere}}
-    </style></head><body><header><h1>AI MEDIA FACTORY OS</h1><p>Komuta merkezi · MVP / Manuel mod</p></header><main><h2>AI Office</h2><div class="grid">{agents}</div><h2>Üretim hattı · {len(rows)} içerik</h2><p>Aşamalar manuel kayıt içindir; yayın veya kredi harcaması tetiklemez.</p><form method="post" action="/content"><input type="hidden" name="token" value="{token}"><input name="title" maxlength="200" required placeholder="Yeni içerik fikri"><select name="platform">{platforms}</select><button>Fikir ekle</button></form><div class="board">{columns}</div></main></body></html>"""
+    </style></head><body><header><h1>AI MEDIA FACTORY OS</h1><p>Komuta merkezi · MVP / Manuel mod</p></header><main><h2>AI Office</h2><div class="grid">{agents}</div><h2>Kanal yönetimi</h2><form method="post" action="/channels"><input type="hidden" name="token" value="{token}"><input name="name" maxlength="100" required placeholder="Kanal adı"><select name="platform">{platforms}</select><input name="language" maxlength="40" required placeholder="Dil"><button>Kanal ekle</button></form><div class="grid">{channel_cards}</div><h2>Üretim hattı · {len(rows)} içerik</h2><p>Aşamalar manuel kayıt içindir; yayın veya kredi harcaması tetiklemez.</p><form method="post" action="/content"><input type="hidden" name="token" value="{token}"><input name="title" maxlength="200" required placeholder="Yeni içerik fikri"><select name="platform">{platforms}</select><select name="channel_id">{channel_options}</select><button>Fikir ekle</button></form><div class="board">{columns}</div><h2>Görev merkezi</h2><p>Görevler kalıcı kuyruğa alınır; yapay zekâ bağlantısı henüz etkin değil.</p><form method="post" action="/jobs"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{content_options}</select><select name="agent">{agent_options}</select><button>Görev oluştur</button></form><div class="grid">{job_cards}</div><h2>Yayın takvimi</h2><form method="post" action="/schedule"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{content_options}</select><label>UTC <input type="datetime-local" name="when" required></label><button>Planla</button></form><div class="grid">{calendar_cards}</div></main></body></html>"""
 
 @app.post("/content")
-def create(title: str = Form(...), platform: str = Form(...), token: str = Form(...), expected: str = Depends(auth)):
+def create(title: str = Form(...), platform: str = Form(...), channel_id: str = Form(""), token: str = Form(...), expected: str = Depends(auth)):
     check(token, expected)
     title = title.strip()
     if not 1 <= len(title) <= 200 or platform not in PLATFORMS:
         raise HTTPException(422, "Invalid content")
     with psycopg.connect() as conn:
-        conn.execute("INSERT INTO contents(title,platform) VALUES (%s,%s)", (title,platform))
+        cid = None
+        if channel_id:
+            if not channel_id.isdigit() or len(channel_id)>18:
+                raise HTTPException(422,"Invalid channel")
+            cid = int(channel_id)
+            if not conn.execute("SELECT id FROM channels WHERE id=%s AND platform=%s",(cid,platform)).fetchone():
+                raise HTTPException(422,"Channel/platform mismatch")
+        conn.execute("INSERT INTO contents(title,platform,channel_id) VALUES (%s,%s,%s)", (title,platform,cid))
     return RedirectResponse("/",303)
 
 @app.post("/content/{id}/stage")
@@ -83,4 +110,50 @@ def move(id: int, stage: str = Form(...), token: str = Form(...), expected: str 
         result = conn.execute("UPDATE contents SET stage=%s WHERE id=%s",(stage,id))
         if not result.rowcount:
             raise HTTPException(404,"Not found")
+    return RedirectResponse("/",303)
+
+@app.post("/channels")
+def add_channel(name: str=Form(...), platform: str=Form(...), language: str=Form(...), token: str=Form(...), expected: str=Depends(auth)):
+    check(token,expected)
+    name,language=name.strip(),language.strip()
+    if not 1<=len(name)<=100 or not 1<=len(language)<=40 or platform not in PLATFORMS:
+        raise HTTPException(422,"Invalid channel")
+    with psycopg.connect() as conn:
+        if not conn.execute("INSERT INTO channels(name,platform,language) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(name,platform,language)).fetchone():
+            raise HTTPException(409,"Channel exists")
+    return RedirectResponse("/",303)
+
+@app.post("/jobs")
+def add_job(content_id: int=Form(...), agent: str=Form(...), token: str=Form(...), expected: str=Depends(auth)):
+    check(token,expected)
+    if agent not in dict(AGENTS):
+        raise HTTPException(422,"Invalid agent")
+    with psycopg.connect() as conn:
+        if not conn.execute("SELECT id FROM contents WHERE id=%s",(content_id,)).fetchone():
+            raise HTTPException(404,"Content not found")
+        if not conn.execute("INSERT INTO jobs(content_id,agent) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(content_id,agent)).fetchone():
+            raise HTTPException(409,"Active job exists")
+    return RedirectResponse("/",303)
+
+@app.post("/jobs/{id}/cancel")
+def cancel_job(id: int, token: str=Form(...), expected: str=Depends(auth)):
+    check(token,expected)
+    with psycopg.connect() as conn:
+        if not conn.execute("UPDATE jobs SET status='cancelled',finished_at=now() WHERE id=%s AND status='queued'",(id,)).rowcount:
+            raise HTTPException(409,"Job is not queued")
+    return RedirectResponse("/",303)
+
+@app.post("/schedule")
+def schedule(content_id: int=Form(...), when: str=Form(...), token: str=Form(...), expected: str=Depends(auth)):
+    from datetime import datetime, timezone
+    check(token,expected)
+    try:
+        dt=datetime.strptime(when,"%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(422,"Invalid UTC date")
+    if dt<=datetime.now(timezone.utc):
+        raise HTTPException(422,"Date must be in the future")
+    with psycopg.connect() as conn:
+        if not conn.execute("UPDATE contents SET scheduled_at=%s WHERE id=%s",(dt,content_id)).rowcount:
+            raise HTTPException(404,"Content not found")
     return RedirectResponse("/",303)
