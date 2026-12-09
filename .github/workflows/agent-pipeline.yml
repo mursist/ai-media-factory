@@ -1,0 +1,41 @@
+name: Eight agent pipeline test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies and run unit tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r backend/requirements.txt
+          cd backend
+          ../.venv/bin/python -m unittest test_worker
+      - name: Run connected agent drafts
+        env:
+          LLM_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          LLM_MODEL: openai/gpt-oss-20b
+          LLM_BASE_URL: https://api.groq.com/openai/v1
+        run: |
+          cd backend
+          ../.venv/bin/python - <<'PY'
+          import time, json
+          from worker import run_task
+          drafts = {}
+          for agent in ("SCOUT","NEXUS","ATLAS","NOVA","PIXEL","ECHO","GUARD","PULSE"):
+              result = run_task(agent,"Tiny workers build a giant coffee machine","YouTube","English",{k:v[:1800] for k,v in drafts.items()})
+              drafts[agent] = result
+              print(agent + ": PASS", flush=True)
+              time.sleep(12)
+          with open("pilot-drafts.json","w",encoding="utf-8") as f:
+              json.dump(drafts,f,ensure_ascii=False,indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pilot-drafts
+          path: backend/pilot-drafts.json
+          retention-days: 3
