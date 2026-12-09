@@ -1,0 +1,32 @@
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: media
+      POSTGRES_USER: media
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U media -d media"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  app:
+    build: ./backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      PGHOST: db
+      PGDATABASE: media
+      PGUSER: media
+      PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+      ADMIN_USER: ${ADMIN_USER:?required}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?required}
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  dbdata:
