@@ -39,11 +39,11 @@ jobs:
           models = call("/models")
           ids = sorted(m["id"] for m in models["data"] if m.get("active",True))
           print("Authentication successful. Available models:", ", ".join(ids))
-          preferred = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
+          preferred = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
           model = next((m for m in preferred if m in ids),None)
           if not model:
               raise SystemExit("No preferred text model available; review listed models.")
-          response = call("/chat/completions",{"model":model,"messages":[{"role":"user","content":"Reply with the word OK."}],"max_tokens":32})
+          response = call("/chat/completions",{"model":model,"messages":[{"role":"user","content":"Reply with the word OK."}],"max_completion_tokens":512})
           if not response["choices"][0]["message"].get("content"):
               raise SystemExit("No text returned")
           print("Text generation successful. Model:",model)
