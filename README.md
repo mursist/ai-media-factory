@@ -15,3 +15,6 @@ Copy .env.example to .env, set unique strong passwords, then run docker compose 
 5. Official social publishing integrations and analytics.
 
 Never commit credentials, tokens or private media. Hosting and external provider access are not included.
+
+## v0.3
+Eight text-agent draft roles, persistent worker queue, pause control, Istanbul scheduling and manual USD/credit ledger. Worker defaults to disabled and queue paused. Configure your own compatible LLM credentials outside GitHub, then enable the worker and resume the queue. No publishing or video generation occurs. See docs/INTEGRATIONS.md for remaining requirements.
