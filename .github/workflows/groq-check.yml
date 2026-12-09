@@ -1,0 +1,39 @@
+name: Groq connection test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Groq credentials and text generation
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error
+          key = os.environ.get("GROQ_API_KEY")
+          if not key:
+              raise SystemExit("GROQ_API_KEY secret is missing")
+          base = "https://api.groq.com/openai/v1"
+          def call(path, payload=None):
+              req = urllib.request.Request(base+path, data=json.dumps(payload).encode() if payload else None, headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=45) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as exc:
+                  raise SystemExit(f"Groq HTTP status: {exc.code}") from None
+          models = call("/models")
+          ids = sorted(m["id"] for m in models["data"] if m.get("active",True))
+          print("Authentication successful. Available models:", ", ".join(ids))
+          preferred = ["llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
+          model = next((m for m in preferred if m in ids),None)
+          if not model:
+              raise SystemExit("No preferred text model available; review listed models.")
+          response = call("/chat/completions",{"model":model,"messages":[{"role":"user","content":"Reply with the word OK."}],"max_tokens":32})
+          if not response["choices"][0]["message"].get("content"):
+              raise SystemExit("No text returned")
+          print("Text generation successful. Model:",model)
+          PY
