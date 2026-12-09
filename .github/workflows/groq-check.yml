@@ -19,12 +19,23 @@ jobs:
               raise SystemExit("GROQ_API_KEY secret is missing")
           base = "https://api.groq.com/openai/v1"
           def call(path, payload=None):
-              req = urllib.request.Request(base+path, data=json.dumps(payload).encode() if payload else None, headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+              req = urllib.request.Request(base+path, data=json.dumps(payload).encode() if payload else None, headers={"Authorization":"Bearer "+key,"Content-Type":"application/json","User-Agent":"AI-Media-Factory/1.0","Accept":"application/json"})
               try:
                   with urllib.request.urlopen(req,timeout=45) as response:
                       return json.load(response)
               except urllib.error.HTTPError as exc:
-                  raise SystemExit(f"Groq HTTP status: {exc.code}") from None
+                  raw = exc.read(8192)
+                  print(f"Groq HTTP {exc.code}; endpoint: {path}")
+                  print("Content-Type:", exc.headers.get("Content-Type","unknown"))
+                  try:
+                      error = json.loads(raw).get("error", {})
+                      for field in ("type","code"):
+                          value = error.get(field)
+                          if isinstance(value,str) and len(value)<100 and all(c.isalnum() or c in "_-" for c in value):
+                              print(f"Error {field}: {value}")
+                  except (ValueError, AttributeError):
+                      print("Non-JSON error response; possible gateway restriction.")
+                  raise SystemExit(1) from None
           models = call("/models")
           ids = sorted(m["id"] for m in models["data"] if m.get("active",True))
           print("Authentication successful. Available models:", ", ".join(ids))
