@@ -68,3 +68,31 @@ powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\backup-windows.ps1 i
 - Yayın kararı, içerik hakları ve ücretli üretim her zaman kullanıcı kontrolünde kalır.
 
 Referanslar: https://github.com/higgsfield-ai/cli ; https://core.telegram.org/bots/api ; https://developers.google.com/youtube/data/guides/uploading_a_video ; https://developers.google.com/youtube/analytics/reference/reports/query
+
+## 8. v0.6 — araştırma, altyazı ve sosyal medya
+
+YouTube Data API anahtarını .env içindeki YOUTUBE_DATA_API_KEY alanına koyun ve API kısıtını YouTube Data API v3 olarak belirleyin. Panelde içerik seçip araştırma alabilirsiniz. Son 30 günün örnekleminde görüntülenme, yayın tarihi ve günlük ortalama gösterilir; bu gerçek zamanlı trend ölçümü veya tüm pazar sıralaması değildir. Ajanlar kaydedilen araştırma verisini taslaklarında kullanır.
+
+İzinli ses dosyasından zaman damgalı altyazı üretimi:
+```powershell
+docker compose --profile tools run --rm editor python /app/captions.py voice.wav captions.srt --language en
+```
+Ses Groq'a gönderilir; kullanıcı kotasına tabidir. Sessiz videoda altyazı üretmeyin. Çıktıyı kontrol edin.
+
+media/production.json örneği:
+```json
+{"reviewed":true,"clips":["clip1.mp4","clip2.mp4"],"narration":"narration.txt","transcribe":true,"output_dir":"finished-001"}
+```
+```powershell
+docker compose --profile tools run --rm editor python /app/production.py production.json
+```
+Montajdan önce anlatım süresini sahne toplamına uygun hazırlayın. Çıktıyı mutlaka izleyin; otomatik yayın yoktur. Seslendirme eSpeak ile yapılır.
+
+Higgsfield: tools/scene_batch.py ile 1–5 sahnenin fiyatını toplu sorgulayın. Örnek plan: {"reviewed":true,"max_credits":70,"scenes":[{"model":"seedance_2_5","duration":5,"prompt":"Reviewed original scene"}]}. Model ID ve maliyet JSON şeması kurulu CLI ile doğrulanmalıdır. quote, submit ve status komutlarında --plan ve --journal kullanılır. Submit için HIGGSFIELD_ALLOW_SUBMIT=true ve açık APPROVE gerekir. Fiyat artarsa durur; belirsiz işlem otomatik yeniden gönderilmez. Limit ön kontrol niteliğindedir, global sağlayıcı harcama garantisi değildir. Klipler indirildikten ve incelendikten sonra production manifestine eklenir.
+
+Instagram: profesyonel hesap ve Meta uygulaması, Instagram Login erişim tokenı ile içerik yayın izni gerekir. INSTAGRAM_ACCESS_TOKEN ve INSTAGRAM_GRAPH_VERSION değerlerini yerel ortamda tanımlayın. Instagram tarafından erişilebilir HTTPS MP4 URL'si gerekir. Manifest reviewed:true, account_id, video_url, caption içerir. tools/social_publish.py instagram prepare --manifest ... --journal ... komutu henüz yayınlanmamış container oluşturur. status işlemi hazır olmasını doğrular. publish ayrı komuttur, INSTAGRAM_ALLOW_PUBLISH=true ve APPROVE gerektirir. Sentetik medya ve diğer açıklamaları platformda ayrıca doğrulayın.
+
+TikTok: Content Posting API, video.upload ve user.info.basic izinleriyle kullanıcı onayı gerekir. TIKTOK_ACCESS_TOKEN yerel ortamda saklanır. Manifest reviewed:true, account_id (open_id), video (yerel MP4) içerir. tools/social_publish.py tiktok prepare --manifest ... --journal ... ile 64 MB'a kadar video inbox'a yüklenir; paylaşım TikTok uygulamasında tamamlanır. status ile işlem durumu sorgulanır. Direct Post yoktur. Canlı API onayları henüz doğrulanmadı.
+
+## 9. Uzak sunucu
+Docker Compose yapısı Linux'a taşınabilir. Sunucuyu kullanıcı hesabı üzerinden sağlayın; güvenlik grubu yalnız gerekli SSH ve HTTPS erişimini açmalı, 8000 ve 5432 dışarı açılmamalıdır. .env dosyasını sunucuya güvenli biçimde oluşturun. docker compose up --build -d ile yerel arayüz başlatılır; HTTPS reverse proxy ve alan adı ayrı yapılandırılmalıdır. CLI ve OAuth için hesap sahibinin yetkilendirmesi gerekir. PC kurulumu tek başına bulut hizmeti sağlamaz. Gerçek sunucu, alan adı, yedekleme ve oturum sürekliliği henüz test edilmedi.
