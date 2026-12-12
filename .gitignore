@@ -7,3 +7,9 @@ __pycache__/
 media/
 backups/
 *.log
+
+secrets/
+*.token.json
+client_secrets*.json
+*.journal.json
+.venv/
