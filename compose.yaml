@@ -1,6 +1,8 @@
 services:
   db:
     image: postgres:16
+    mem_limit: 1g
+    cpus: 0.75
     restart: unless-stopped
     environment:
       POSTGRES_DB: media
@@ -15,6 +17,8 @@ services:
       retries: 20
   app:
     build: ./backend
+    mem_limit: 768m
+    cpus: 0.75
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
@@ -29,12 +33,19 @@ services:
       SEED_PORTFOLIO: ${SEED_PORTFOLIO:-true}
       ADMIN_USER: ${ADMIN_USER:?required}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?required}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
     depends_on:
       db:
         condition: service_healthy
   worker:
     build: ./backend
     command: ["python","worker.py"]
+    mem_limit: 768m
+    cpus: 0.75
     restart: unless-stopped
     environment:
       PGHOST: db
@@ -47,12 +58,13 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
     depends_on:
       app:
-        condition: service_started
+        condition: service_healthy
   renderer:
     build: ./backend
     command: ["python","render_center.py"]
     restart: unless-stopped
     cpus: 1.5
+    mem_limit: 3g
     environment:
       PGHOST: db
       PGDATABASE: media
@@ -63,11 +75,13 @@ services:
       - ./media:/media
     depends_on:
       app:
-        condition: service_started
+        condition: service_healthy
   telegram:
     profiles: ["telegram"]
     build: ./backend
     command: ["python","telegram_bot.py"]
+    mem_limit: 256m
+    cpus: 0.25
     restart: unless-stopped
     environment:
       PGHOST: db
@@ -78,11 +92,13 @@ services:
       TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
     depends_on:
       app:
-        condition: service_started
+        condition: service_healthy
   editor:
     profiles: ["tools"]
     build: ./backend
     working_dir: /media
+    mem_limit: 3g
+    cpus: 1.5
     environment:
       LLM_API_KEY: ${LLM_API_KEY:-}
       YOUTUBE_DATA_API_KEY: ${YOUTUBE_DATA_API_KEY:-}
