@@ -18,6 +18,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - ./media:/media:ro
     environment:
       PGHOST: db
       PGDATABASE: media
@@ -43,6 +45,22 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-20b}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+    depends_on:
+      app:
+        condition: service_started
+  renderer:
+    build: ./backend
+    command: ["python","render_center.py"]
+    restart: unless-stopped
+    cpus: 1.5
+    environment:
+      PGHOST: db
+      PGDATABASE: media
+      PGUSER: media
+      PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    volumes:
+      - ./media:/media
     depends_on:
       app:
         condition: service_started
