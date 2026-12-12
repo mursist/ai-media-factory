@@ -4,7 +4,7 @@ import psycopg
 
 TASKS = {
 "ATLAS":"Create a production plan with dependencies and human approval gates.",
-"SCOUT":"Suggest research questions and credible sources to verify. Do not claim live trend data or fabricate citations.",
+"SCOUT":"Suggest research questions and credible sources to verify. Use dated YouTube research snapshots when supplied; distinguish observed counts and averages from estimates. Otherwise suggest sources, never fabricate citations.",
 "NEXUS":"Propose distinct content angles, audience and hypotheses to test.",
 "NOVA":"Write an original short-form script, narration and shot list.",
 "PIXEL":"Write consistent character descriptions and shot-by-shot Higgsfield prompts.",
@@ -53,10 +53,12 @@ def tick():
           SELECT j.id FROM jobs j JOIN jobs p ON p.id=j.depends_on WHERE j.status='queued' AND p.status IN ('failed','cancelled')
           UNION SELECT j.id FROM jobs j JOIN blocked b ON b.id=j.depends_on WHERE j.status='queued')
           UPDATE jobs SET status='cancelled',result='Upstream task did not complete',finished_at=now() WHERE id IN (SELECT id FROM blocked) AND status='queued'""")
-        job=conn.execute("""SELECT j.id,j.agent,c.title,c.platform,coalesce(ch.language,'English'),j.pipeline_id,coalesce(ch.profile,'{}'::jsonb) FROM jobs j JOIN contents c ON c.id=j.content_id LEFT JOIN channels ch ON ch.id=c.channel_id LEFT JOIN jobs p ON p.id=j.depends_on WHERE j.status='queued' AND (j.depends_on IS NULL OR p.status='completed') ORDER BY j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
+        job=conn.execute("""SELECT j.id,j.agent,c.title,c.platform,coalesce(ch.language,'English'),j.pipeline_id,coalesce(ch.profile,'{}'::jsonb),c.research_snapshot FROM jobs j JOIN contents c ON c.id=j.content_id LEFT JOIN channels ch ON ch.id=c.channel_id LEFT JOIN jobs p ON p.id=j.depends_on WHERE j.status='queued' AND (j.depends_on IS NULL OR p.status='completed') ORDER BY j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
         if not job: return False
         conn.execute("UPDATE jobs SET status='running',started_at=now() WHERE id=%s",(job[0],))
         context=dict(conn.execute("SELECT agent,left(result,1800) FROM jobs WHERE pipeline_id=%s AND status='completed' ORDER BY id",(job[5],)).fetchall()) if job[5] else {}
+        if job[7]:
+            context['youtube_research_snapshot']=json.dumps(job[7],ensure_ascii=False)[:6000]
     try:
         result=run_task(*job[1:5],context=context,profile=job[6])
         status="completed"
