@@ -1,0 +1,69 @@
+{
+  "status": "draft_relative_to_launch",
+  "timezone": "Europe/Istanbul",
+  "paid_generation_enabled": false,
+  "proposed_total_credit_ceiling": 280,
+  "notes": "Ceiling is a proposed maximum, not authorization. No spend is scheduled. Use approved footage and offline montage. One premium 5-second shot per planned video at an estimated 35 credits; quote exact costs first.",
+  "weeks": [
+    {
+      "week": 1,
+      "posts": [
+        {
+          "day": "Tuesday",
+          "channel": "WildHaven Builds",
+          "title": "From Fallen Logs to a Cozy Forest Cabin"
+        },
+        {
+          "day": "Friday",
+          "channel": "Tiny Forge Worlds",
+          "title": "Tiny Workers Build a Giant Espresso Machine"
+        }
+      ]
+    },
+    {
+      "week": 2,
+      "posts": [
+        {
+          "day": "Tuesday",
+          "channel": "Pebble & Pip Kids",
+          "title": "Pebble and Pip Learn the Colors of the Rainbow"
+        },
+        {
+          "day": "Friday",
+          "channel": "Little Tale Cinema",
+          "title": "The Last Letter He Never Sent"
+        }
+      ]
+    },
+    {
+      "week": 3,
+      "posts": [
+        {
+          "day": "Tuesday",
+          "channel": "WildHaven Builds",
+          "title": "A Tiny Shelter Before the Snowstorm"
+        },
+        {
+          "day": "Friday",
+          "channel": "Tiny Forge Worlds",
+          "title": "The Tiny Crew Repairs a Broken Watch"
+        }
+      ]
+    },
+    {
+      "week": 4,
+      "posts": [
+        {
+          "day": "Tuesday",
+          "channel": "Pebble & Pip Kids",
+          "title": "Pip Learns to Share"
+        },
+        {
+          "day": "Friday",
+          "channel": "Little Tale Cinema",
+          "title": "A Lantern Left in the Rain"
+        }
+      ]
+    }
+  ]
+}
