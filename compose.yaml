@@ -64,6 +64,9 @@ services:
     profiles: ["tools"]
     build: ./backend
     working_dir: /media
+    environment:
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      YOUTUBE_DATA_API_KEY: ${YOUTUBE_DATA_API_KEY:-}
     volumes:
       - ./media:/media
     command: ["python","/app/media.py","--help"]
