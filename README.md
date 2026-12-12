@@ -29,3 +29,6 @@ The GitHub workflow Portfolio integration test exercises the Docker stack withou
 
 ## v0.5 — local production tools
 The dashboard contains a CSS pixel office driven by the recent real jobs (refresh to update). The tea animation is decorative. See `docs/LOCAL_PRODUCTION_TR.md` for optional media, Telegram, Higgsfield CLI, YouTube OAuth/analytics, backup and launch instructions. The first-month editorial plan is in `config/first-month-plan.json`. No automatic external publication or paid generation is enabled. The YouTube uploader deliberately only uploads private videos after confirmation. IG/TikTok publishing, live trend retrieval, automated premium production, and cloud hosting are not implemented. All external integrations require owner credentials and live acceptance tests.
+
+## v0.7 — integrated local planning and rendering
+Opt-in automatic text drafting (1–4 new chains/day), fair channel selection from existing ideas, draft export, authenticated local render queue, MP4 download and hash-checked local review. All remain paused by default. No automatic external publication or paid generation. Windows startup and readiness helpers included. See docs/LOCAL_PRODUCTION_TR.md for remaining live account and host tests.
