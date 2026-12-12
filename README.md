@@ -18,3 +18,11 @@ Never commit credentials, tokens or private media. Hosting and external provider
 
 ## v0.3
 Eight text-agent draft roles, persistent worker queue, pause control, Istanbul scheduling and manual USD/credit ledger. Worker defaults to disabled and queue paused. Configure your own compatible LLM credentials outside GitHub, then enable the worker and resume the queue. No publishing or video generation occurs. See docs/INTEGRATIONS.md for remaining requirements.
+
+## Four-channel portfolio / Windows setup
+
+The initial database seeds four proposed YouTube profiles and 20 draft ideas unless SEED_PORTFOLIO=false. These are local records, not real YouTube channels. Names and handles are not checked for availability.
+
+Windows: install and start Docker Desktop, clone this repo into a user-owned folder, then run `powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\setup-windows.ps1` from that folder. Existing .env is preserved; generated passwords and Groq key stay local. Review .env privately, never commit it. Dashboard: http://localhost:8000. The worker is paused by default. Select a draft and create an eight-agent pipeline; resume only when ready to use Groq quota. No video creation or publication is enabled. The queue stores draft dependencies and prior context.
+
+The GitHub workflow Portfolio integration test exercises the Docker stack without provider keys or credits. See config/channel-portfolio.json and docs/HIGGSFIELD_SETUP.md. YouTube account creation, authorization, child audience settings, media generation/editing, publishing, and remote hosting still require separate implementation or account-owner actions.
