@@ -23,6 +23,7 @@ services:
       PGDATABASE: media
       PGUSER: media
       PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+      YOUTUBE_DATA_API_KEY: ${YOUTUBE_DATA_API_KEY:-}
       SEED_PORTFOLIO: ${SEED_PORTFOLIO:-true}
       ADMIN_USER: ${ADMIN_USER:?required}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?required}
