@@ -1,0 +1,16 @@
+"""Pixel office rendering; only real job states are animated as work."""
+from html import escape
+
+def render(agents, jobs, paused):
+    rooms=[]
+    colors=["#9a92e5","#71b6a5","#e4bc72","#c88aa9","#8ea9e6","#d9956f","#84ba8b","#82b8cb"]
+    for i,(name,role) in enumerate(agents):
+        active=next((j for j in jobs if j[2]==name and j[3]=="running"),None)
+        waiting=sum(j[2]==name and j[3]=="queued" for j in jobs)
+        state="working" if active else "waiting" if waiting else "idle"
+        label="Çalışıyor" if active else "Sırada" if waiting else "Boşta"
+        detail=escape(active[1]) if active else f"{waiting} görev"
+        rooms.append(f'<div class="room {state}" style="--shirt:{colors[i]}"><div class="room-label">{name} · {role}</div><div class="plant">▥</div><div class="desk"><div class="monitor"><span></span></div><div class="keyboard"></div></div><div class="person"><div class="hair"></div><div class="face">··</div><div class="shirt"></div></div><div class="room-status">{label} · {detail}</div></div>')
+    return '<div class="office">'+''.join(rooms)+'<div class="hall"><span class="tea">☕</span><span>Çaycı · Ofis servisi (dekoratif animasyon)</span></div></div>'
+
+CSS=""" .office{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:8px;padding:12px;background:#142437;border:5px solid #35465b;border-radius:12px}.room{height:178px;position:relative;overflow:hidden;background:repeating-linear-gradient(90deg,#b28b63 0px,#b28b63 29px,#a27a56 30px,#a27a56 32px);border:4px solid #52647a;box-shadow:inset 0 5px #d5ac82}.room-label,.room-status{position:absolute;left:0;right:0;background:#182638ed;color:#eff7ff;padding:6px;font-size:11px;z-index:2}.room-status{bottom:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.desk{position:absolute;left:22%;top:49px;width:58%;height:47px;background:#795137;border:4px solid #523e2c;box-shadow:0 7px #493b32}.monitor{position:absolute;left:28%;top:1px;width:42%;height:27px;background:#162936;border:4px solid #53626d}.monitor span{display:block;height:100%;background:#73d6b5;opacity:.35}.keyboard{position:absolute;left:35%;bottom:2px;width:34%;height:7px;background:#d1dbe0}.person{position:absolute;left:42%;top:91px;width:31px;height:43px;filter:drop-shadow(3px 3px #65472f)}.hair{height:10px;background:#42382f;margin:0 3px}.face{height:14px;background:#efbb90;margin:0 3px;color:#3b2d29;text-align:center;line-height:10px;font-weight:bold}.shirt{height:18px;background:var(--shirt);border:3px solid #465261}.plant{position:absolute;right:7px;top:33px;color:#50754e;font-size:24px}.working .person{animation:typing .5s steps(2) infinite}.working .monitor span{animation:blink 1s steps(2) infinite;opacity:1}.working .room-status{background:#176a51}.waiting .room-status{background:#75531f}.hall{grid-column:1/-1;position:relative;height:52px;background:#34485c;padding:8px 12px;text-align:center;color:#dce9f3;font-size:12px}.tea{position:absolute;bottom:2px;left:5%;animation:tea 9s linear infinite alternate;font-size:24px}@keyframes tea{to{left:88%}}@keyframes typing{to{transform:translateY(-3px)}}@keyframes blink{to{opacity:.45}}@media(max-width:700px){.office{grid-template-columns:repeat(2,minmax(110px,1fr))}}@media(prefers-reduced-motion:reduce){.office *{animation:none!important}}"""
