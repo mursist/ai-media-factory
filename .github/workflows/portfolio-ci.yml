@@ -49,11 +49,14 @@ jobs:
           print('Portfolio and draft pipeline endpoints passed')
           PY
           docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF (SELECT count(*) FROM channels) <> 4 OR (SELECT count(*) FROM contents) <> 20 OR (SELECT count(*) FROM jobs WHERE pipeline_id IS NOT NULL) <> 8 THEN RAISE EXCEPTION 'Unexpected seed or pipeline'; END IF; END \$\$;"
-          docker compose exec -T worker python -m unittest test_worker
+          docker compose exec -T worker python -m unittest test_worker test_production
       - name: Verify tools and offline media
         run: |
           python3 -m compileall -q backend tools
           docker compose exec -T worker sh -c 'set -e; mkdir -p /tmp/testmedia; ffmpeg -nostdin -v error -f lavfi -i color=c=blue:s=160x90:r=30 -t 1 -c:v libx264 /tmp/testmedia/clip.mp4; printf "Test narration" > /tmp/testmedia/voice.txt; python /app/voice.py /tmp/testmedia/voice.txt /tmp/testmedia/voice.wav; printf "{\"clips\":[\"/tmp/testmedia/clip.mp4\"],\"output\":\"/tmp/testmedia/output.mp4\",\"voice\":\"/tmp/testmedia/voice.wav\"}" > /tmp/testmedia/manifest.json; python /app/media.py --manifest /tmp/testmedia/manifest.json; ffprobe -v error -show_entries stream=codec_type,width,height -of json /tmp/testmedia/output.mp4'
+      - name: Verify complete reviewed clip workflow
+        run: |
+          docker compose exec -T worker sh -c 'set -e; printf "{\"reviewed\":true,\"clips\":[\"/tmp/testmedia/clip.mp4\"],\"narration\":\"/tmp/testmedia/voice.txt\",\"output_dir\":\"/tmp/testmedia/bundle\"}" > /tmp/testmedia/production.json; python /app/production.py /tmp/testmedia/production.json; test -s /tmp/testmedia/bundle/final.mp4; test -s /tmp/testmedia/bundle/review.json'
       - name: Collect safe test logs
         if: failure()
         run: docker compose logs --no-color --tail=100
