@@ -25,6 +25,7 @@ if (-not (Test-Path '.env')) {
 } else {
     Write-Host 'Existing .env preserved; no credentials overwritten.'
 }
+if (-not (Test-Path 'media')) { New-Item -ItemType Directory 'media' | Out-Null }
 docker compose up --build -d
 if ($LASTEXITCODE -ne 0) { throw 'Docker compose failed. Review its output.' }
 Write-Host 'Dashboard: http://localhost:8000 (initial startup may take a moment)'
