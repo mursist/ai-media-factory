@@ -45,5 +45,27 @@ services:
     depends_on:
       app:
         condition: service_started
+  telegram:
+    profiles: ["telegram"]
+    build: ./backend
+    command: ["python","telegram_bot.py"]
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGDATABASE: media
+      PGUSER: media
+      PGPASSWORD: ${POSTGRES_PASSWORD:?required}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
+    depends_on:
+      app:
+        condition: service_started
+  editor:
+    profiles: ["tools"]
+    build: ./backend
+    working_dir: /media
+    volumes:
+      - ./media:/media
+    command: ["python","/app/media.py","--help"]
 volumes:
   dbdata:
