@@ -1,6 +1,7 @@
 """Durable text-agent worker. No publishing or video credit spending."""
 import os, time, json, urllib.request, urllib.error
 import psycopg
+import planner
 
 TASKS = {
 "ATLAS":"Create a production plan with dependencies and human approval gates.",
@@ -53,6 +54,7 @@ def tick():
           SELECT j.id FROM jobs j JOIN jobs p ON p.id=j.depends_on WHERE j.status='queued' AND p.status IN ('failed','cancelled')
           UNION SELECT j.id FROM jobs j JOIN blocked b ON b.id=j.depends_on WHERE j.status='queued')
           UPDATE jobs SET status='cancelled',result='Upstream task did not complete',finished_at=now() WHERE id IN (SELECT id FROM blocked) AND status='queued'""")
+        planner.schedule(conn)
         job=conn.execute("""SELECT j.id,j.agent,c.title,c.platform,coalesce(ch.language,'English'),j.pipeline_id,coalesce(ch.profile,'{}'::jsonb),c.research_snapshot FROM jobs j JOIN contents c ON c.id=j.content_id LEFT JOIN channels ch ON ch.id=c.channel_id LEFT JOIN jobs p ON p.id=j.depends_on WHERE j.status='queued' AND (j.depends_on IS NULL OR p.status='completed') ORDER BY j.id FOR UPDATE OF j SKIP LOCKED LIMIT 1""").fetchone()
         if not job: return False
         conn.execute("UPDATE jobs SET status='running',started_at=now() WHERE id=%s",(job[0],))
@@ -67,6 +69,8 @@ def tick():
         status="failed"
     with psycopg.connect() as conn:
         conn.execute("UPDATE jobs SET status=%s,result=%s,finished_at=now() WHERE id=%s AND status='running'",(status,result,job[0]))
+        if status=="completed" and job[1]=="PULSE" and job[5]:
+            conn.execute("UPDATE contents SET stage='Prompt' WHERE stage IN ('Fikir','Araştırma','Senaryo') AND id=(SELECT content_id FROM jobs WHERE id=%s)",(job[0],))
     return True
 
 if __name__=="__main__":
