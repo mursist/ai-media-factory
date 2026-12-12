@@ -106,3 +106,23 @@ Docker Compose yapısı Linux'a taşınabilir. Sunucuyu kullanıcı hesabı üze
 - check-windows.ps1 temel programları ve uygulama sağlığını kontrol eder. start-windows.ps1 mevcut veritabanını ve ayarları koruyarak servisleri başlatır. İsterseniz enable-windows-autostart.ps1 ile oturum açıldığında başlatma görevini kaydedebilirsiniz. Docker Desktop'ın oturumla başlatılması ve uyku ayarı ayrıca kullanıcı tarafından yapılmalıdır. Oturum açılmadan başlatma veya otomatik Windows login yoktur.
 - Ana kuyruğu durdurmak yeni metin ve montaj görevlerini durdurur; devam eden işler hemen kesilmez. Ücretli CLI ve sosyal medya komutları bu ana kuyruktan bağımsızdır.
 - Üretim zincirinin dış servislerle tam otomatik hale gelmesi, gerçek CLI/OAuth kabul testleri, hesap açılışı ve telefon erişimi (güvenli özel ağ) kurulumda ayrıca yapılmalıdır. Public port açmayın.
+
+## 11. 32 GB RAM / 1 TB Windows masaüstü kurulumu
+
+Kişisel Windows hesabı ile çalıştırın. Docker Desktop güncel desteklenen Windows ve WSL 2 gerektirir. Önce winver ve wsl --version ile kontrol edin; BIOS sanallaştırması açık olmalıdır. Gerekirse yönetici PowerShell ile WSL kurulumu/güncellemesi ve Windows yeniden başlatması yapın. Windows güncellemeleri mevcut uygulamalara etkileri değerlendirilerek kullanıcı tarafından yapılmalıdır.
+
+Winget paketleri: Git.Git, Python.Python.3.12, OpenJS.NodeJS.LTS, Docker.DockerDesktop. Kurulumdan sonra yeni PowerShell açın ve Docker Desktop'ı başlatıp ilk kullanım ekranlarını tamamlayın.
+
+```powershell
+$root = Join-Path $env:LOCALAPPDATA 'AI-Media-Factory'
+if (-not (Test-Path $root)) { git clone https://github.com/mursist/ai-media-factory.git $root; if ($LASTEXITCODE -ne 0) { throw 'Clone failed' } }
+Set-Location $root
+git remote -v
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File .\install-desktop.ps1 -AutoStart
+```
+
+Bu yol OneDrive ile eşitlenen masaüstüne .env ve özel medya yazma riskini azaltır. Masaüstüne sadece yerel panel kısayolu oluşturulur. Var olan klasör veya .env otomatik silinmez. Mevcut klon güncellenecekse önce git status ve yedek alın, sonra git pull --ff-only. Kurulumda Groq anahtarını yalnızca yerel gizli giriş alanına yazın. GitHub Actions secret değeri bilgisayara otomatik kopyalanmaz. Docker Desktop ayarlarında oturum açılışında başlatma özelliğini açın. Güç ayarları kullanıcı kontrolündedir; uyku modunda hizmet durur.
+
+Varsayılan Compose sınırları: db 1 GiB / 0.75 CPU, app ve worker ayrı ayrı 768 MiB / 0.75 CPU, renderer 3 GiB / 1.5 CPU. Ana servisler toplam 5.5 GiB limit; WSL ve Docker ek yükü dahil değildir. İsteğe bağlı editor ve telegram ek kaynak kullanır. 40 GB boş alan alt sınır önerisidir; medya büyüklüğünü takip edin. Hiçbir WSL global ayarı otomatik değiştirilmez.
+
+Yerel panel http://127.0.0.1:8000 . İlk kurulumda ekranda verilen admin parolası .env dosyasında kalır. Tüm harcama ve dış yayın özellikleri kapalıdır. Önce ücretsiz temel test ve hesap doğrulamaları; ücretli üretim için ayrı onay gerekir.
