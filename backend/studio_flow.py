@@ -241,7 +241,14 @@ def panel(c,token,options):
             local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
             if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
-            if os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" and (mac_motion or cloud_mode()):html+='<p>YouTube bağlantısı kapalı. Demoyu indirip izleyebilirsiniz.</p>'
+            channel=c.execute("SELECT external_channel_id,profile->>'audience' FROM channels WHERE id=%s",(channel_id,)).fetchone()
+            cid,audience=channel or (None,None)
+            from pathlib import Path
+            token_dir=os.getenv("YOUTUBE_TOKEN_DIR","")
+            connected=bool(token_dir and re.fullmatch(r"UC[A-Za-z0-9_-]{22}",cid or "") and (Path(token_dir)/(cid+".json")).is_file())
+            if plan:
+                html+=f'<div class="quality-review"><b>7 · YouTube yayın paketi</b><p>Kanal: {escape(channel_name)} · {"Çocuklara özel" if audience=="made_for_kids" else "Genel izleyici" if audience=="general" else "Hedef kitle doğrulanmalı"} · Gizli (Private) · AI içerik beyanı: Evet</p><p><b>Başlık:</b> {escape(plan["title"])}</p><details><summary>Video açıklaması</summary><p>{escape(plan["description"])}</p></details></div>'
+            if (os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" or not connected) and (mac_motion or cloud_mode()):html+='<p>YouTube bağlantısı bekleniyor. Önce bu kanalı OAuth ile yetkilendirin. Demo dosyası korunur.</p>'
             else:html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
         archived_video=False
         if render and state in ("rejected","failed"):
@@ -252,7 +259,12 @@ def panel(c,token,options):
             html+=f'<video controls preload="none" width="220" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
         if state=="uploaded" and pub:
             remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
-            if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
+            if remote and remote[0]:
+                metrics=c.execute("SELECT performance FROM publication_outbox WHERE id=%s",(pub,)).fetchone()[0] or {}
+                privacy=metrics.get("privacy")
+                html+=f'<p><b>{"YouTube’da herkese açık" if privacy=="public" else "YouTube’da liste dışı" if privacy=="unlisted" else "Gizli yükleme tamamlandı"}</b> · {escape(channel_name)}</p><p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
+                if metrics:html+=f'<p>İzlenme: {escape(str(metrics.get("views","—")))} · Beğeni: {escape(str(metrics.get("likes","—")))} · Yorum: {escape(str(metrics.get("comments","—")))}</p><small>Son ölçüm: {escape(str(metrics.get("retrieved_at","")))}</small>'
+                html+=form("refresh_metrics","Yayın durumunu ve istatistikleri yenile")
         if state=="failed" and not archived and not scenes and not render and not pub:
             html+=form("resume","Başarısız adımdan devam et" if pid else "Araştırmayı yeniden dene")
         if state=="failed":
@@ -382,6 +394,10 @@ def register(app,auth,check):
             cid,_,plan,render=get(c,rid,"preview")
             ch=c.execute("SELECT ch.external_channel_id,ch.profile->>'audience' FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.id=%s",(cid,)).fetchone()
             if not ch or ch[1] not in ("general","made_for_kids") or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",ch[0] or ""):raise HTTPException(409,"Kanal kimliği eksik")
+            if cloud_mode():
+                from pathlib import Path
+                token_dir=os.getenv("YOUTUBE_TOKEN_DIR","")
+                if not token_dir or not (Path(token_dir)/(ch[0]+".json")).is_file():raise HTTPException(409,"Bu kanalın OAuth bağlantısı eksik")
             rr=c.execute("SELECT status,sha256 FROM renders WHERE id=%s FOR UPDATE",(render,)).fetchone()
             if not rr or rr[0] not in ("ready","approved"):raise HTTPException(409)
             with inside("renders/"+render+"/final.mp4",{".mp4"}).open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
@@ -391,6 +407,15 @@ def register(app,auth,check):
             c.execute("UPDATE renders SET status='approved' WHERE id=%s",(render,))
             c.execute("UPDATE studio_runs SET status='uploading',publication_id=%s,updated_at=now() WHERE id=%s",(pub,rid))
         return redirect()
+    @app.post("/studio/{rid}/refresh_metrics")
+    def refresh_metrics(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT publication_id FROM studio_runs WHERE id=%s AND status='uploaded'",(rid,)).fetchone()
+            if not row or not row[0]:raise HTTPException(409,"Önce gizli yükleme tamamlanmalı")
+            c.execute("UPDATE publication_outbox SET metrics_checked_at=NULL WHERE id=%s AND status='private_uploaded' AND (metrics_checked_at IS NULL OR metrics_checked_at<now()-interval '60 seconds')",(row[0],))
+        return redirect()
+
     @app.post("/studio/{rid}/reject")
     def reject(rid:str,token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
