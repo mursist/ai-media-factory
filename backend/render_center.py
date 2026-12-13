@@ -23,6 +23,7 @@ def migrate(conn):
       manifest JSONB NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
       error TEXT, sha256 TEXT, created_at TIMESTAMPTZ DEFAULT now(),
       started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ)""")
+    conn.execute("ALTER TABLE renders ADD COLUMN IF NOT EXISTS quality_report JSONB")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS render_active ON renders(content_id) WHERE status IN ('queued','running')")
 
 def panel(conn,token,options):
@@ -77,6 +78,13 @@ def register(app,auth,check):
         try:p=inside("renders/"+rid+"/cover.jpg",{".jpg"})
         except (ValueError,OSError):raise HTTPException(404,"Cover unavailable for this render")
         return FileResponse(p,media_type="image/jpeg",filename="cover.jpg")
+    @app.get("/renders/{rid}/quality")
+    def quality(rid:str,expected:str=Depends(auth)):
+        lookup(rid)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT quality_report FROM renders WHERE id=%s",(rid,)).fetchone()
+        if not row or not row[0]:raise HTTPException(404,"Bu eski montaj için teknik rapor yok")
+        return row[0]
     @app.post("/renders/{rid}/approve")
     def approve(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
@@ -96,6 +104,7 @@ def tick():
         if not row:return False
         conn.execute("UPDATE renders SET status='running',started_at=now() WHERE id=%s",(row[0],))
     rid,m=row
+    report=None
     try:
         root=ROOT/"renders"/rid
         root.mkdir(parents=True,exist_ok=False)
@@ -117,14 +126,20 @@ def tick():
                 captions=root/"captions.srt";transcribe(voice,captions,m["language"])
         from media import assemble
         out=root/"final.mp4";assemble(clips,out,voice,captions,preserve_audio=m.get('preserve_audio',False))
+        from quality import assess,save
+        report=assess(out,studio=bool(m.get("studio")))
+        edit_path=root/"ai-edit.json"
+        if edit_path.is_file():
+            report["ai_edit"]=json.loads(edit_path.read_text(encoding="utf-8"))
+        save(root/"quality.json",report)
         # Actual video frame, not an unrelated or misleading thumbnail.
-        subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(out),"-frames:v","1","-vf","scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2","-q:v","2",str(root/"cover.jpg")],check=True,timeout=60)
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-ss",str(max(0,min(report["duration"]-0.25,report["duration"]*0.7))),"-i",str(out),"-frames:v","1","-vf","scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2","-q:v","2",str(root/"cover.jpg")],check=True,timeout=60)
         with out.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
         status,error="ready",None
     except Exception as exc:
         status,error,digest="failed",type(exc).__name__,None
     with psycopg.connect() as conn:
-        conn.execute("UPDATE renders SET status=%s,error=%s,sha256=%s,finished_at=now() WHERE id=%s AND status='running'",(status,error,digest,rid))
+        conn.execute("UPDATE renders SET status=%s,error=%s,sha256=%s,quality_report=%s::jsonb,finished_at=now() WHERE id=%s AND status='running'",(status,error,digest,json.dumps(report,ensure_ascii=False) if report is not None else None,rid))
     return True
 
 if __name__=="__main__":
