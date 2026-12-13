@@ -1,5 +1,7 @@
 import json,unittest
-from studio_flow import plan_from_text,potential
+from studio_flow import plan_from_text,potential,scene_gallery
+from decimal import Decimal
+from datetime import datetime,timezone,timedelta
 
 def sample():
     return {"title":"Tiny pencil","description":"Original AI-generated fictional short","potential":"Sınırlı örneklem; kesin tahmin yok.","narration":"","scenes":[{"duration":5,"prompt":"A tiny adult worker in a blue uniform lifts a yellow pencil."} for _ in range(4)]}
@@ -17,3 +19,19 @@ class StudioFlowTests(unittest.TestCase):
         self.assertIsNone(potential({"videos":[]})["median_views_per_day"])
     def test_median_not_prediction(self):
         self.assertEqual(potential({"videos":[{"average_views_per_day":10},{"average_views_per_day":30}]})["median_views_per_day"],20)
+
+    def test_scene_gallery_shows_partial_downloads(self):
+        a,b="a"*32,"b"*32
+        now=datetime.now(timezone.utc)
+        rows=[(a,1,"downloaded",Decimal("7.500"),True),(b,2,"submitted",Decimal("7.500"),True)]
+        meta={a:(now,now,now+timedelta(seconds=70),"wan3_0",None,"<untrusted>"),b:(now,now,None,"wan3_0",None,"second")}
+        html=scene_gallery(rows,meta)
+        self.assertIn("1/2 hazır",html)
+        self.assertIn("/studio/clip/"+a+"?download=true",html)
+        self.assertNotIn("/studio/clip/"+b,html)
+        self.assertIn("1 dk 10 sn",html)
+        self.assertIn("data-elapsed-from",html)
+        self.assertIn("&lt;untrusted&gt;",html)
+        self.assertIn("15 kredi rezerve",html)
+    def test_empty_scene_gallery(self):
+        self.assertEqual(scene_gallery([],{}),"")
