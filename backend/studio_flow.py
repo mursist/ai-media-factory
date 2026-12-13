@@ -111,17 +111,24 @@ def tick(run_task):
                 elif st and st[0] in ("failed","unknown"):fail(c,rid,"YouTube yüklemesi başarısız veya belirsiz; Studio'da kontrol edin.")
 
 LABELS={"research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
+def flow_steps(state):
+    stages=[("Araştırma",("research_queued","researching")),("AI ajanları",("drafts",)),("Plan ve fiyat",("planning","quotes")),("Video",("generating",)),("Montaj",("montage_review","rendering")),("Demo",("preview",)),("YouTube",("uploading","uploaded"))]
+    current=next((i for i,(_,states) in enumerate(stages) if state in states),-1)
+    return '<div class="flow-steps">'+''.join(f'<div class="flow-step {"done" if (current>=0 and i<current) or state=="uploaded" else "current" if i==current else ""}"><b>{"✓" if (current>=0 and i<current) or state=="uploaded" else str(i+1)}</b>{label}</div>' for i,(label,_) in enumerate(stages))+'</div>'
+
 def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     ud,um=generation_center.usage(c)
     cards=[]
     for rid,title,state,pid,plan,stats,render,pub,error in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error FROM studio_runs s JOIN contents x ON x.id=s.content_id ORDER BY s.created_at DESC LIMIT 20").fetchall():
-        html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>'
+        html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
         if pid:
             done=c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s AND status='completed'",(pid,)).fetchone()[0]
             html+=f'<p>AI ajanları: {done}/8</p><progress max="8" value="{done}"></progress>'
+            failures=c.execute("SELECT agent,result FROM jobs WHERE pipeline_id=%s AND status=\'failed\'",(pid,)).fetchall()
+            for agent,result in failures:html+=f\'<p class="flow-error">{escape(agent)}: {escape(result or "Hata")}</p>\'
         scenes=c.execute("SELECT id,scene_no,status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()
         if plan:
             html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
