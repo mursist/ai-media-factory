@@ -1,5 +1,5 @@
 """Foreground macOS supervisor, local-only dashboard; no GPU service assumed."""
-import os,sys,time,subprocess,shutil,urllib.request,fcntl,socket,webbrowser
+import os,sys,time,subprocess,shutil,urllib.request,fcntl,socket,webbrowser,signal
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -7,6 +7,8 @@ ROOT=Path(__file__).resolve().parents[1]
 def main():
     if sys.platform!="darwin":raise SystemExit("macOS only")
     os.umask(0o077)
+    def terminate(_signum,_frame):raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,terminate)
     lock=(ROOT/"native.lock").open("a+b")
     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:raise SystemExit("Factory is already running")
@@ -58,6 +60,7 @@ def main():
         start("worker")
         start("renderer")
         start("bridge")
+        if os.getenv("AF_KEEP_AWAKE")=="1":children["awake"]=subprocess.Popen(["/usr/bin/caffeinate","-s","-w",str(os.getpid())],cwd=ROOT,env=env,start_new_session=True)
         print("Mac factory: http://127.0.0.1:8000 | Ctrl+C to stop",flush=True)
         print("Cloud video mode: explicit quote approval and private upload only.",flush=True)
         if os.getenv("AF_NO_BROWSER")!="1":webbrowser.open("http://127.0.0.1:8000")
