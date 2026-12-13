@@ -45,7 +45,7 @@ jobs:
               return urllib.request.urlopen(req,timeout=10).read().decode()
           html=get()
           assert 'class="office"' in html and 'Çaycı' in html
-          for page in ('home','office','channels','production','jobs','research','generation','render','publish','calendar','finance'):
+          for page in ('home','automation','office','channels','production','jobs','research','generation','render','publish','calendar','finance'):
               assert 'id="'+page+'"' in html and 'data-page="'+page+'"' in html
           assert html.count('Yerel taslak · henüz bağlanmadı')==4
           for name in ('WildHaven Builds','Pebble &amp; Pip Kids','Little Tale Cinema','Tiny Forge Worlds'):
@@ -55,7 +55,7 @@ jobs:
           print('Portfolio and draft pipeline endpoints passed')
           PY
           docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF (SELECT count(*) FROM channels) <> 4 OR (SELECT count(*) FROM contents) <> 20 OR (SELECT count(*) FROM jobs WHERE pipeline_id IS NOT NULL) <> 8 THEN RAISE EXCEPTION 'Unexpected seed or pipeline'; END IF; END \$\$;"
-          docker compose exec -T worker python -m unittest test_worker test_production
+          docker compose exec -T worker python -m unittest test_worker test_production test_studio_flow
       - name: Verify tools and offline media
         run: |
           python3 -m compileall -q backend tools
@@ -133,6 +133,48 @@ jobs:
           print('Budget, no replay, private publication and metrics checks passed')
           PY
           docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF (SELECT count(*) FROM generations WHERE status='submitted' AND cost=35) <> 1 OR (SELECT count(*) FROM publication_outbox WHERE status='private_uploaded' AND performance->>'views'='100') <> 1 THEN RAISE EXCEPTION 'Unexpected generation or publication'; END IF; END \$\$;"
+      - name: Verify one-click studio orchestration without external providers
+        run: |
+          docker compose exec -T worker python - <<'PY'
+          import json,psycopg,studio_flow
+          from unittest.mock import patch
+          from test_studio_flow import sample
+          rid='a'*32
+          with psycopg.connect() as c:
+              c.execute("UPDATE generations SET status='downloaded' WHERE status='submitted'")
+              c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,20)",(rid,))
+          with patch.object(studio_flow,'research',return_value={'videos':[{'average_views_per_day':20}],'retrieved_at':'synthetic'}):
+              studio_flow.tick(lambda *a,**k:None)
+          with psycopg.connect() as c:
+              pid,state=c.execute("SELECT pipeline_id,status FROM studio_runs WHERE id=%s",(rid,)).fetchone()
+              assert state=='drafts' and pid
+              assert c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s",(pid,)).fetchone()[0]==8
+              c.execute("UPDATE jobs SET status='completed',result='synthetic' WHERE pipeline_id=%s",(pid,))
+          studio_flow.tick(lambda *a,**k:json.dumps(sample()))
+          with psycopg.connect() as c:
+              assert c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND status='quote_queued'",(rid,)).fetchone()[0]==4
+              c.execute("UPDATE generations SET status='quoted',cost=10,updated_at=now() WHERE studio_run_id=%s",(rid,))
+          PY
+          python3 - <<'PY'
+          import urllib.request,urllib.parse,urllib.error,base64,re
+          base='http://127.0.0.1:8000'
+          auth='Basic '+base64.b64encode(b'admin:ci-only-admin-password-2026').decode()
+          def req(path,data=None):
+              return urllib.request.urlopen(urllib.request.Request(base+path,data=urllib.parse.urlencode(data).encode() if data is not None else None,headers={'Authorization':auth}),timeout=20).read()
+          html=req('/').decode()
+          token=re.search(r'name="token" value="([a-f0-9]+)"',html).group(1)
+          rid='a'*32
+          try:req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes'})
+          except urllib.error.HTTPError as exc:assert exc.code==409
+          else:raise AssertionError('Budget exceeded without approval')
+          req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes','raise_budget':'yes'})
+          PY
+          docker compose exec -T worker python - <<'PY'
+          import psycopg
+          with psycopg.connect() as c:
+              assert c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND status='approved' AND reserved_at IS NOT NULL",('a'*32,)).fetchone()[0]==4
+              assert c.execute("SELECT count(*) FROM renders WHERE content_id=20").fetchone()[0]==0
+          PY
       - name: Collect safe test logs
         if: failure()
         run: docker compose logs --no-color --tail=100
