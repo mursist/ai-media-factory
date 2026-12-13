@@ -18,6 +18,7 @@ def migrate(c):
       status TEXT NOT NULL DEFAULT 'research_queued', pipeline_id TEXT, plan JSONB,
       potential JSONB, render_id TEXT REFERENCES renders(id), publication_id TEXT,
       error TEXT, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
+    c.execute("ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS studio_run_active ON studio_runs(content_id) WHERE status NOT IN ('failed','rejected','uploaded')")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS studio_run_id TEXT REFERENCES studio_runs(id)")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS scene_no INTEGER")
@@ -152,8 +153,8 @@ def panel(c,token,options):
         engine_label="Fiyat onayı gerekli · Yerel GPU kapalı" if os.getenv("HIGGSFIELD_BRIDGE_ENABLED")=="true" else "Higgsfield bağlantısı bekleniyor · Yerel GPU kapalı"
     engine_title="Bulut video motoru" if cloud_mode() else "Yerel üretim motoru"
     engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>{engine_title}</b><small>{engine_label}</small></div><span class="engine-tag">{engine_tag}</span></div>'
-    for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\') FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
-        category="approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state in ("uploaded","rejected") else "attention" if state=="failed" else "active"
+    for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name,archived in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\'),s.archived_at FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
+        category="archive" if archived or state=="rejected" else "approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state=="uploaded" else "attention" if state=="failed" else "active"
         html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
@@ -221,15 +222,21 @@ def panel(c,token,options):
         if state=="uploaded" and pub:
             remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
             if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
-        if state=="failed" and not scenes and not render and not pub:
+        if state=="failed" and not archived and not scenes and not render and not pub:
             html+=form("resume","Başarısız adımdan devam et" if pid else "Araştırmayı yeniden dene")
+        if state=="failed":
+            html+=form("archive","Arşivden çıkar" if archived else "Arşive al")
+        if state=="rejected" and cloud_mode() and os.getenv("HIGGSFIELD_BRIDGE_ENABLED")=="true" and not pub:
+            eligible=c.execute("SELECT EXISTS(SELECT 1 FROM generations WHERE studio_run_id=%s AND engine='mac_wan') AND NOT EXISTS(SELECT 1 FROM generations WHERE studio_run_id=%s AND (engine<>'mac_wan' OR reserved_at IS NOT NULL OR job_id IS NOT NULL))",(rid,rid)).fetchone()[0]
+            if eligible:
+                html+=form("remake_cloud","Higgsfield ile yeniden hazırla",'<small>Yeni araştırma ve fiyat teklifi; onay olmadan kredi harcanmaz. Eski dosyalar korunur.</small>')
         if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
     return f"""<div class="studio-intro"><h2>İçerik stüdyosu</h2><p>Kanalı seçin, üretimi başlatın. Araştırma ve ajanlar otomatik çalışır; kararlar size aittir.</p></div>
 <form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
 {engine_status}
-<div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button></div>
+<div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
 <div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
 
 def register(app,auth,check):
@@ -338,6 +345,30 @@ def register(app,auth,check):
             if not row or row[0] not in ("quotes","local_review","montage_review","preview"):raise HTTPException(409)
             c.execute("UPDATE studio_runs SET status='rejected',updated_at=now() WHERE id=%s",(rid,))
             c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','local_planned')",(rid,))
+        return redirect()
+
+    @app.post("/studio/{rid}/archive")
+    def archive(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            if not c.execute("UPDATE studio_runs SET archived_at=CASE WHEN archived_at IS NULL THEN now() ELSE NULL END WHERE id=%s AND status='failed'",(rid,)).rowcount:raise HTTPException(409,"Yalnızca başarısız kayıt arşivlenebilir")
+        return redirect()
+
+    @app.post("/studio/{rid}/remake_cloud")
+    def remake_cloud(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if not cloud_mode() or os.getenv("HIGGSFIELD_BRIDGE_ENABLED")!="true" or not os.getenv("YOUTUBE_DATA_API_KEY") or not os.getenv("LLM_API_KEY") or os.getenv("WORKER_ENABLED")!="true":raise HTTPException(409,"Bulut ve araştırma bağlantıları gerekli")
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            row=c.execute("SELECT content_id,status,publication_id FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            if not row or row[1]!="rejected" or row[2]:raise HTTPException(409,"Yalnızca durdurulmuş yerel deneme yeniden hazırlanabilir")
+            cid=row[0]
+            c.execute("SELECT id FROM contents WHERE id=%s FOR UPDATE",(cid,))
+            rows=c.execute("SELECT engine,status,reserved_at,job_id FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
+            if not rows or any(engine!="mac_wan" or st not in ("downloaded","cancelled","failed") or reserved or job for engine,st,reserved,job in rows):raise HTTPException(409,"Önce eski sağlayıcı işlemini kontrol edin")
+            if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(cid,)).fetchone() or c.execute("SELECT 1 FROM generations WHERE content_id=%s AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown','local_running','local_queued')",(cid,)).fetchone():raise HTTPException(409,"Mevcut üretim sürüyor")
+            if not c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,cid)).fetchone():raise HTTPException(409,"Bu fikir zaten aktif")
+            c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
 
     @app.post("/studio/{rid}/resume")
