@@ -11,7 +11,9 @@ if os.name!="nt":raise SystemExit("Windows only")
 if not (root/"media").exists():(root/"media").mkdir()
 print("PostgreSQL 16 must be running on localhost port 5432.")
 admin=getpass.getpass("PostgreSQL postgres administrator password: ")
-key=getpass.getpass("Groq API key (Enter to skip): ").strip()
+key=os.environ.pop("AF_SETUP_GROQ_KEY", "").strip()
+if not key:
+    key=getpass.getpass("Groq API key (Enter to skip): ").strip()
 if key and (not key.startswith("gsk_") or not all(c.isalnum() or c in "_-" for c in key)):raise SystemExit("Unexpected key format")
 db="ai_media_factory";role="ai_media_factory"
 pw=secrets.token_hex(32);web=secrets.token_hex(32)
