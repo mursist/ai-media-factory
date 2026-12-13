@@ -108,7 +108,7 @@ def tick():
                 from neural_voice import synthesize
                 synthesize(m["narration"],voice,m["voice"])
             else:
-                subprocess.run([sys.executable,"/app/voice.py",str(text),str(voice),"--language","tr" if m["language"]=="tr" else "en-us"],check=True,timeout=120)
+                subprocess.run([sys.executable,str(Path(__file__).with_name("voice.py")),str(text),str(voice),"--language","tr" if m["language"]=="tr" else "en-us"],check=True,timeout=120)
             if m["transcribe"]:
                 from captions import transcribe
                 captions=root/"captions.srt";transcribe(voice,captions,m["language"])
