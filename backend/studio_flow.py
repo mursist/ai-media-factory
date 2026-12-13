@@ -128,6 +128,10 @@ def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     ud,um=generation_center.usage(c)
     cards=[]
+    configured=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
+    local_ready=configured and local_engine.ready()
+    engine_label="Hazır · 0 Higgsfield kredisi" if local_ready else "Başlatılıyor veya model henüz erişilemiyor" if configured else "Kurulum bekleniyor"
+    engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>Yerel üretim motoru</b><small>{engine_label}</small></div><span class="engine-tag">SDXL / GPU</span></div>'
     for rid,title,state,pid,plan,stats,render,pub,error in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error FROM studio_runs s JOIN contents x ON x.id=s.content_id ORDER BY s.created_at DESC LIMIT 20").fetchall():
         html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
@@ -144,16 +148,17 @@ def panel(c,token,options):
         if plan:
             html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
         if scenes:
-            html+="<p>"+ " · ".join(f"Sahne {n}: {escape(st)} ({cost if cost is not None else '—'} kredi)" for _,n,st,cost,fresh in scenes)+"</p>"
+            scene_labels={"quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
+            html+='<div class="scene-grid">'+''.join(f'<div class="scene-tile"><small>SAHNE {n:02d} · 5 sn</small><b>{escape(scene_labels.get(st,st))}</b><span>{format(cost.normalize(),"f") if cost is not None else "—"} kredi</span></div>' for _,n,st,cost,fresh in scenes)+'</div>'
         def form(action,label,extra=""):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
         if state in ("quotes","local_review") and len(scenes)==4:
             html+=form("refresh_research","Talebi daha geniş araştır")
             html+='<p><b>Yerel demo · 0 Higgsfield kredisi:</b> SDXL görselleri ve sinematik kamera hareketleri. Nesne animasyonu değildir; yayın kalitesi ayrıca incelenmeli.</p>'
-            if os.getenv("LOCAL_ENGINE_ENABLED","false")=="true":
+            if local_ready:
                 html+=form("local","Yerel demoyu üret · 0 kredi",'<label><input type="checkbox" name="reviewed" value="yes" required> Yerel önizleme üretimini onaylıyorum</label>')
             else:
-                html+='<p>Yerel motor henüz kurulu değil.</p>'
+                html+='<p>Yerel motor hazırlanıyor. Hazır olduğunda üretim onayı bu ekranda açılacak. Kurulum sürerken taslağı durdurmayın.</p>'
             if state=="local_review":html+=form("paid_quote","Premium fiyatı sorgula")
         evidence=bool(stats and stats.get("high_view_examples",0)>0)
         if state=="quotes" and not evidence:
@@ -176,7 +181,7 @@ def panel(c,token,options):
             local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
             if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
-            html+=form("upload","YouTube’a gizli yükle",'<label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim, hakları ve hedef kitle ayarını kontrol ettim; gizli yüklemeyi onaylıyorum</label>')
+            html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
         if state=="uploaded" and pub:
             remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
             if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
@@ -187,7 +192,7 @@ def panel(c,token,options):
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
     return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan ve potansiyel değerlendirmesi otomatik. Yerel demo sıfır Higgsfield kredisiyle; premium üretim ayrı fiyat ve onayla. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Premium mod için en az bir 100 bin izlenmeli araştırma örneği gerekir. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
 <form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required><option value="0">Sistem sıradaki fikri seçsin</option>{options}</select><button>İçeriği otomatik hazırla</button></form>
-<div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
+{engine_status}<div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
 
 def register(app,auth,check):
     def get(c,rid,status):
@@ -265,9 +270,9 @@ def register(app,auth,check):
             if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
         return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4")
     @app.post("/studio/{rid}/upload")
-    def upload(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def upload(rid:str,reviewed:str=Form(""),hook_ok:str=Form(""),visual_ok:str=Form(""),audio_ok:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
-        if reviewed!="yes":raise HTTPException(422)
+        if any(v!="yes" for v in (reviewed,hook_ok,visual_ok,audio_ok)):raise HTTPException(422,"Kalite kontrolü ve yükleme onayı gerekli")
         if os.getenv("YOUTUBE_BRIDGE_ENABLED","false").lower()!="true":raise HTTPException(409,"YouTube köprüsü kapalı")
         with psycopg.connect() as c:
             cid,_,plan,render=get(c,rid,"preview")
