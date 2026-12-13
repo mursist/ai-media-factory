@@ -5,7 +5,7 @@ from pathlib import Path
 def run(args, cwd=None):
     subprocess.run(args,check=True,stdin=subprocess.DEVNULL,timeout=900,cwd=cwd)
 
-def assemble(clips, output, voice=None, captions=None):
+def assemble(clips, output, voice=None, captions=None, preserve_audio=False):
     clips=[Path(p).resolve(strict=True) for p in clips]
     if not 1<=len(clips)<=30: raise ValueError("1–30 clips required")
     output=Path(output).resolve()
@@ -14,7 +14,17 @@ def assemble(clips, output, voice=None, captions=None):
     with tempfile.TemporaryDirectory() as temp:
         root=Path(temp)
         for i,clip in enumerate(clips):
-            run(["ffmpeg","-nostdin","-v","error","-i",str(clip),"-map","0:v:0","-vf","scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30","-an","-c:v","libx264","-pix_fmt","yuv420p",str(root/f"{i}.mp4")])
+            args=["ffmpeg","-nostdin","-v","error","-i",str(clip)]
+            audio=preserve_audio and voice is None
+            if audio:
+                probe=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(clip)],capture_output=True,text=True,check=True,timeout=30)
+                if probe.stdout.strip():
+                    args+=["-map","0:v:0","-map","0:a:0","-af","apad"]
+                else:
+                    args+=["-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-map","0:v:0","-map","1:a:0"]
+                args+=["-c:a","aac","-ar","48000","-ac","2","-shortest"]
+            else:args+=["-map","0:v:0","-an"]
+            run(args+["-vf","scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30","-c:v","libx264","-pix_fmt","yuv420p",str(root/f"{i}.mp4")])
         listing=root/"clips.txt"
         listing.write_text("".join(f"file '{i}.mp4'\n" for i in range(len(clips))),encoding="utf-8")
         merged=root/"merged.mp4"
@@ -22,6 +32,8 @@ def assemble(clips, output, voice=None, captions=None):
         args=["ffmpeg","-nostdin","-v","error","-i",str(merged)]
         if voice:
             args+=["-i",str(Path(voice).resolve(strict=True)),"-map","0:v","-map","1:a:0","-af","apad","-shortest","-c:a","aac"]
+        elif preserve_audio:
+            args+=["-map","0:v","-map","0:a:0","-c:a","aac"]
         else:
             args+=["-map","0:v","-an"]
         if captions:
