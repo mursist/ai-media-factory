@@ -96,9 +96,27 @@ def process(j):
         if action=="quoting":
             data.update(result="quoted",cost=str(cost(cli("generate","cost",*params))))
         elif action=="submitting":
-            # Requote, then submit once; any transport failure is unknown, never retried.
-            if cost(cli("generate","cost",*params))>Decimal(j["cost"]):data.update(result="price_changed")
-            else:data.update(result="submitted",job_id=job_id(cli("generate","create",*params)))
+            # Continuity: extract a frame from the preceding completed original clip.
+            # A reference is uploaded by the official CLI only after owner approval.
+            import tempfile
+            with tempfile.TemporaryDirectory(prefix="factory-frame-") as td:
+                try:
+                    if j.get("previous_scene"):
+                        if model!="wan3_0":raise ValueError("Continuity model mismatch")
+                        previous=ROOT/"media"/"generated"/(uuid.UUID(j["previous_scene"]).hex+".mp4")
+                        if not previous.is_file():raise FileNotFoundError("Previous scene")
+                        image=Path(td)/"start.png"
+                        subprocess.run(["ffmpeg","-nostdin","-v","error","-sseof","-0.15","-i",str(previous),"-frames:v","1",str(image)],check=True,timeout=45,capture_output=True)
+                        if not image.is_file() or image.stat().st_size<1024:raise ValueError("Missing continuation frame")
+                        params+=["--start-image",str(image)]
+                    actual=cost(cli("generate","cost",*params))
+                except Exception as exc:
+                    print("Pre-submit reference/quote:",type(exc).__name__,flush=True)
+                    data.update(result="price_changed")
+                else:
+                    # A changed price or unsupported reference stops; never silently fall back.
+                    if actual>Decimal(j["cost"]):data.update(result="price_changed")
+                    else:data.update(result="submitted",job_id=job_id(cli("generate","create",*params)))
         elif action=="polling":
             v=cli("generate","get",j["job_id"])
             if isinstance(v,list):
