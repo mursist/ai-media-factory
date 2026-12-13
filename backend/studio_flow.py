@@ -1,5 +1,5 @@
 """Owner-controlled one-click production runs. No automatic paid approval or public publication."""
-import os,json,uuid,re,hashlib,statistics,math
+import os,json,uuid,re,hashlib,statistics,math,ssl,socket,urllib.error
 from html import escape
 from decimal import Decimal
 from fastapi import Depends,Form,HTTPException
@@ -100,7 +100,15 @@ def tick(run_task):
                         c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],local_engine.engine_name() if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None))
                     c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
         except Exception as exc:
-            with psycopg.connect() as c:fail(c,rid,"Araştırma veya üretim planı tamamlanamadı: "+type(exc).__name__)
+            reason=type(exc).__name__
+            if isinstance(exc,urllib.error.HTTPError):reason="HTTP "+str(exc.code)
+            elif isinstance(exc,urllib.error.URLError):
+                if isinstance(exc.reason,ssl.SSLCertVerificationError):reason="TLS sertifika doğrulaması başarısız"
+                elif isinstance(exc.reason,socket.gaierror):reason="DNS çözümleme hatası"
+                elif isinstance(exc.reason,TimeoutError):reason="Bağlantı zaman aşımı"
+                else:reason="Bağlantı hatası ("+type(exc.reason).__name__+")"
+            step="YouTube araştırması" if state=="research_queued" else "Üretim planı"
+            with psycopg.connect() as c:fail(c,rid,step+" tamamlanamadı: "+reason)
     with psycopg.connect() as c:
         for rid,state,render,pub in c.execute("SELECT id,status,render_id,publication_id FROM studio_runs WHERE status IN ('quotes','generating','rendering','uploading') FOR UPDATE SKIP LOCKED").fetchall():
             if state in ("quotes","generating"):
