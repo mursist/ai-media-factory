@@ -155,7 +155,10 @@ def panel(c,token,options):
             else:
                 html+='<p>Yerel motor henüz kurulu değil.</p>'
             if state=="local_review":html+=form("paid_quote","Premium fiyatı sorgula")
-        if state=="quotes" and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
+        evidence=bool(stats and stats.get("high_view_examples",0)>0)
+        if state=="quotes" and not evidence:
+            html+='<p><b>Premium beklemede:</b> En az bir 100 bin izlenmeli araştırma örneği gerekli. İlgili örneklerin gerçekten aynı formatta olduğunu siz de kontrol edin. Yerel önizleme serbest.</p>'
+        if state=="quotes" and evidence and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
             if all(x[4] for x in scenes):
@@ -182,7 +185,7 @@ def panel(c,token,options):
         if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
-    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan ve potansiyel değerlendirmesi otomatik. Yerel demo sıfır Higgsfield kredisiyle; premium üretim ayrı fiyat ve onayla. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
+    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan ve potansiyel değerlendirmesi otomatik. Yerel demo sıfır Higgsfield kredisiyle; premium üretim ayrı fiyat ve onayla. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Premium mod için en az bir 100 bin izlenmeli araştırma örneği gerekir. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
 <form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required><option value="0">Sistem sıradaki fikri seçsin</option>{options}</select><button>İçeriği otomatik hazırla</button></form>
 <div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
 
@@ -215,6 +218,8 @@ def register(app,auth,check):
         with psycopg.connect() as c:
             paused,day,month=c.execute("SELECT paused,credit_day,credit_month FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()
             get(c,rid,"quotes")
+            evidence=c.execute("SELECT potential FROM studio_runs WHERE id=%s",(rid,)).fetchone()[0] or {}
+            if not evidence.get("high_view_examples",0):raise HTTPException(409,"Premium üretim için yüksek izlenmeli örnek kanıtı gerekli")
             rows=c.execute("SELECT status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
             if len(rows)!=4 or not all(st=="quoted" and cost is not None and fresh for st,cost,fresh in rows):raise HTTPException(409,"Tüm fiyatlar hazır ve güncel olmalı")
             total=sum(x[1] for x in rows);ud,um=generation_center.usage(c)
