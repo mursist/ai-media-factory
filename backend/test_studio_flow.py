@@ -1,5 +1,5 @@
 import json,unittest
-from studio_flow import plan_from_text,potential,scene_gallery
+from studio_flow import plan_from_text,potential,scene_gallery,release_permission
 from decimal import Decimal
 from datetime import datetime,timezone,timedelta
 
@@ -47,3 +47,19 @@ class StudioFlowTests(unittest.TestCase):
     def test_invalid_visual_bible(self):
         plan=sample();plan["visual_bible"]="x"*651
         with self.assertRaises(ValueError):plan_from_text(json.dumps(plan))
+
+    def test_public_release_requires_explicit_scope_and_enable(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        cid="UC"+"A"*22
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/(cid+".json")
+            path.write_text(json.dumps({"scopes":["https://www.googleapis.com/auth/youtube.force-ssl"]}))
+            with patch.dict("os.environ",{"YOUTUBE_TOKEN_DIR":td},clear=True):
+                self.assertFalse(release_permission(cid))
+            with patch.dict("os.environ",{"YOUTUBE_TOKEN_DIR":td,"YOUTUBE_PUBLIC_ENABLED":"true"},clear=True):
+                self.assertTrue(release_permission(cid))
+                self.assertFalse(release_permission("../escape"))
+                path.write_text(json.dumps({"scopes":["https://www.googleapis.com/auth/youtube.upload"]}))
+                self.assertFalse(release_permission(cid))
