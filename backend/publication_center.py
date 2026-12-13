@@ -16,6 +16,7 @@ def migrate(c):
 
     c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS performance JSONB")
     c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS metrics_checked_at TIMESTAMPTZ")
+    c.execute("""CREATE TABLE IF NOT EXISTS publication_metrics_daily(publication_id TEXT REFERENCES publication_outbox(id), observed_day DATE, metrics JSONB NOT NULL, PRIMARY KEY(publication_id,observed_day))""")
 
 def panel(c,token):
     rows=c.execute("SELECT r.id,c.title,coalesce(ch.profile->>'audience','') FROM renders r JOIN contents c ON c.id=r.content_id LEFT JOIN channels ch ON ch.id=c.channel_id WHERE r.status='approved' AND c.platform='YouTube' ORDER BY r.created_at DESC LIMIT 50").fetchall()
@@ -78,6 +79,24 @@ def register(app,auth,check):
             if val is not None:
                 if type(val) is not int or not 0<=val<=10**15:raise HTTPException(422)
                 clean[key]=val
+        analytics=m.get("analytics")
+        if analytics is not None:
+            from datetime import date,timedelta
+            import math
+            if not isinstance(analytics,dict) or not isinstance(analytics.get("values"),dict):raise HTTPException(422)
+            try:
+                start=date.fromisoformat(analytics["start"]);end=date.fromisoformat(analytics["end"])
+                if not 0<=(end-start).days<=31 or end>date.today():raise ValueError()
+            except (ValueError,KeyError,TypeError):raise HTTPException(422)
+            values={}
+            for key in ("estimatedMinutesWatched","averageViewDuration","averageViewPercentage","subscribersGained","subscribersLost"):
+                val=analytics["values"].get(key)
+                if val is not None:
+                    if type(val) not in (float,int) or not math.isfinite(val) or not 0<=val<=10**15:raise HTTPException(422)
+                    values[key]=val
+            if values:clean["analytics"]={"start":str(start),"end":str(end),"values":values}
         with psycopg.connect() as c:
             if not c.execute("UPDATE publication_outbox SET performance=%s::jsonb,metrics_checked_at=now() WHERE id=%s AND status='private_uploaded'",(json.dumps(clean),data.get("id"))).rowcount:raise HTTPException(404)
+            c.execute("INSERT INTO publication_metrics_daily(publication_id,observed_day,metrics) VALUES (%s,(now() AT TIME ZONE 'Europe/Istanbul')::date,%s::jsonb) ON CONFLICT(publication_id,observed_day) DO UPDATE SET metrics=EXCLUDED.metrics",(data.get("id"),json.dumps(clean)))
+            c.execute("DELETE FROM publication_metrics_daily WHERE observed_day < (now() AT TIME ZONE 'Europe/Istanbul')::date-90")
         return {"ok":True}
