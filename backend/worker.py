@@ -2,8 +2,10 @@
 import os, time, json, urllib.request, urllib.error
 import psycopg
 import planner
+import studio_flow
 
 TASKS = {
+"DIRECTOR": "Consolidate the completed draft chain into exactly one JSON object, no Markdown or commentary. Schema: title (English <=100 ASCII characters), description (English, disclose AI-generated fiction, <=4000 bytes), potential (Turkish qualitative interpretation of supplied research, <=1500 bytes, never predict views), narration (optional English <=200 bytes and <=36 words, empty for purely visual ASMR), scenes (exactly four objects each with duration:5 and prompt: English 30–3500 characters). Total 20 seconds. Each scene prompt must stand alone and repeat consistent visual character, wardrobe, setting and object descriptions. Build one clear before-to-after story, no physical production steps. Use no unverifiable citations or performance numbers. All content requires human review.",
 "ATLAS":"Create an entirely digital AI production plan: generated clips, local editing, human review, and private upload only. No physical sets, actors, camera gear, recordings or physical build schedule. State all checks as pending until actually performed.",
 "SCOUT":"Research audience hooks and content angles. Use only the dated YouTube snapshot supplied in context as observed evidence; never invent titles, books, authors, reports, links, publication dates or metrics. If no snapshot is present, explicitly say no live data was supplied and suggest search queries and questions, not purported sources. Do not research physical fabrication or safety standards for a fictional AI scene.",
 "NEXUS":"Propose distinct content angles and select one recommended angle. Provide qualitative test hypotheses and measurable metrics, never fabricated numerical lift, CTR or retention predictions. Keep digital generation practical.",
@@ -78,6 +80,8 @@ def tick():
 if __name__=="__main__":
     while True:
         try:
+            if os.environ.get("WORKER_ENABLED")=="true" and os.environ.get("LLM_API_KEY") and os.environ.get("LLM_MODEL"):
+                studio_flow.tick(run_task)
             worked=tick()
         except Exception as exc:
             print("Worker:",type(exc).__name__,flush=True)
