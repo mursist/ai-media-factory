@@ -52,13 +52,33 @@ def send_preview(token,chat,rid):
         if not json.load(r).get("ok"):raise RuntimeError("Preview failed")
     return f"Videoyu izledikten sonra yerel onay: /approve {rid} {row[0][:12]} (yayın değildir)."
 
+def notify(token,owner):
+    # Durable event key: notification does not expose raw errors, prompts or credentials.
+    with psycopg.connect() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS telegram_notified (event_key TEXT PRIMARY KEY, sent_at TIMESTAMPTZ DEFAULT now())")
+        rows=c.execute("""SELECT 'job:'||id::text, 'Metin görevi başarısız: #'||id::text FROM jobs WHERE status='failed' AND finished_at>now()-interval '24 hours'
+          UNION ALL SELECT 'render:'||id, 'Montaj hatası: '||id FROM renders WHERE status='failed' AND finished_at>now()-interval '24 hours'
+          UNION ALL SELECT 'review:'||id, 'Video onay bekliyor. /video '||id FROM renders WHERE status='ready' AND finished_at>now()-interval '24 hours'
+          UNION ALL SELECT 'generation:'||id, 'Higgsfield işlemi kontrol edilmeli: '||id FROM generations WHERE status IN ('failed','unknown') AND updated_at>now()-interval '24 hours'
+          UNION ALL SELECT 'upload:'||id, 'YouTube yüklemesi kontrol edilmeli: '||id FROM publication_outbox WHERE status IN ('failed','unknown') AND updated_at>now()-interval '24 hours'""").fetchall()
+        for key,message in rows[:50]:
+            if c.execute("SELECT 1 FROM telegram_notified WHERE event_key=%s",(key,)).fetchone():continue
+            api(token,"sendMessage",{"chat_id":owner,"text":message})
+            c.execute("INSERT INTO telegram_notified(event_key) VALUES (%s) ON CONFLICT DO NOTHING",(key,))
+            c.commit()
+
 def main():
     token=os.getenv("TELEGRAM_BOT_TOKEN","")
     owner=os.getenv("TELEGRAM_OWNER_ID","")
     if not token or not owner.isdecimal(): raise SystemExit("Telegram owner/token not configured")
     offset=0
+    last_notify=0
     while True:
         try:
+            if time.monotonic()-last_notify>120:
+                last_notify=time.monotonic()
+                try:notify(token,owner)
+                except Exception as exc:print("Telegram notify:",type(exc).__name__,flush=True)
             for u in api(token,"getUpdates",{"offset":offset,"timeout":25,"allowed_updates":["message"]}):
                 offset=u["update_id"]+1
                 m=u.get("message",{})
