@@ -1,5 +1,5 @@
 """Owner-controlled one-click production runs. No automatic paid approval or public publication."""
-import os,json,uuid,re,hashlib,statistics
+import os,json,uuid,re,hashlib,statistics,math
 from html import escape
 from decimal import Decimal
 from fastapi import Depends,Form,HTTPException
@@ -133,7 +133,11 @@ def panel(c,token,options):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
             if all(x[4] for x in scenes):
-                html+=form("approve","Video üretimini onayla",f'<label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>')
+                extra=f'<label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>'
+                if ud+total>day or um+total>month:
+                    nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
+                    extra+=f'<label><input type="checkbox" name="raise_budget" value="yes" required> Bu üretim için günlük limiti {nd}, aylık limiti {nm} krediye yükseltmeyi onaylıyorum</label>'
+                html+=form("approve","Video üretimini onayla",extra)
             else:html+=form("requote","Fiyatları yenile")
         if state=="montage_review":
             for gid,n,st,cost,fresh in scenes:
@@ -148,7 +152,7 @@ def panel(c,token,options):
         if state in ("quotes","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
-    return f"""<h2>Tek tuşlu üretim</h2><p>İçeriği seçin; araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Bütçe ayarları Higgsfield sayfasında.</p>
+    return f"""<h2>Tek tuşlu üretim</h2><p>İçeriği seçin; araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
 <form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{options}</select><button>İçeriği otomatik hazırla</button></form>
 <div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
 
@@ -171,7 +175,7 @@ def register(app,auth,check):
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
     @app.post("/studio/{rid}/approve")
-    def approve(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def approve(rid:str,reviewed:str=Form(""),raise_budget:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes":raise HTTPException(422)
         with psycopg.connect() as c:
@@ -180,7 +184,12 @@ def register(app,auth,check):
             rows=c.execute("SELECT status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
             if len(rows)!=4 or not all(st=="quoted" and cost is not None and fresh for st,cost,fresh in rows):raise HTTPException(409,"Tüm fiyatlar hazır ve güncel olmalı")
             total=sum(x[1] for x in rows);ud,um=generation_center.usage(c)
-            if paused or ud+total>day or um+total>month:raise HTTPException(409,"Kuyruk duraklatılmış veya kredi bütçesi yetersiz")
+            if paused:raise HTTPException(409,"Kuyruk duraklatılmış")
+            if ud+total>day or um+total>month:
+                if raise_budget!="yes":raise HTTPException(409,"Kredi bütçesi yetersiz")
+                nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
+                if nm>100000:raise HTTPException(409,"Bütçe üst sınırı aşıldı")
+                c.execute("UPDATE factory_settings SET credit_day=%s,credit_month=%s WHERE id=1",(nd,nm))
             c.execute("UPDATE generations SET status='approved',reserved_at=now(),updated_at=now() WHERE studio_run_id=%s",(rid,))
             c.execute("UPDATE studio_runs SET status='generating',updated_at=now() WHERE id=%s",(rid,))
         return redirect()
@@ -223,7 +232,7 @@ def register(app,auth,check):
         with psycopg.connect() as c:
             cid,_,plan,render=get(c,rid,"preview")
             ch=c.execute("SELECT ch.external_channel_id,ch.profile->>'audience' FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.id=%s",(cid,)).fetchone()
-            if not ch or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",ch[0] or ""):raise HTTPException(409,"Kanal kimliği eksik")
+            if not ch or ch[1] not in ("general","made_for_kids") or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",ch[0] or ""):raise HTTPException(409,"Kanal kimliği eksik")
             rr=c.execute("SELECT status,sha256 FROM renders WHERE id=%s FOR UPDATE",(render,)).fetchone()
             if not rr or rr[0] not in ("ready","approved"):raise HTTPException(409)
             with inside("renders/"+render+"/final.mp4",{".mp4"}).open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
