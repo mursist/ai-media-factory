@@ -164,10 +164,10 @@ jobs:
           html=req('/').decode()
           token=re.search(r'name="token" value="([a-f0-9]+)"',html).group(1)
           rid='a'*32
-          try:req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes'})
+          try:req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes','quoted_total':'40'})
           except urllib.error.HTTPError as exc:assert exc.code==409
           else:raise AssertionError('Budget exceeded without approval')
-          req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes','raise_budget':'yes'})
+          req('/studio/'+rid+'/approve',{'token':token,'reviewed':'yes','quoted_total':'40','raise_budget':'yes','approved_day':75,'approved_month':75})
           PY
           docker compose exec -T worker python - <<'PY'
           import psycopg
