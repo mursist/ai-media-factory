@@ -140,6 +140,7 @@ def credit_text(value):
     return format(value.normalize(),"f") if value is not None else "—"
 
 def scene_gallery(scenes,metadata):
+    if not scenes:return ""
     labels={"quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı · sırada","submitting":"Sağlayıcıya gönderiliyor","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
     done=sum(st=="downloaded" for _,_,st,_,_ in scenes)
     active=sum(st in ("submitting","submitted","polling","local_running") for _,_,st,_,_ in scenes)
@@ -242,8 +243,10 @@ def panel(c,token,options):
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
             if os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" and (mac_motion or cloud_mode()):html+='<p>YouTube bağlantısı kapalı. Demoyu indirip izleyebilirsiniz.</p>'
             else:html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
+        archived_video=False
         if render and state in ("rejected","failed"):
             ready=c.execute("SELECT 1 FROM renders WHERE id=%s AND status IN ('ready','approved')",(render,)).fetchone()
+            archived_video=bool(ready)
             if ready:html+=f'<p><b>Arşivdeki montaj</b></p><video controls playsinline preload="none" width="220" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
         if state=="uploaded" and render:
             html+=f'<video controls preload="none" width="220" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
@@ -259,12 +262,13 @@ def panel(c,token,options):
             if eligible:
                 html+=form("remake_cloud","Higgsfield ile yeniden hazırla",'<small>Yeni araştırma ve fiyat teklifi; onay olmadan kredi harcanmaz. Eski dosyalar korunur.</small>')
         if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
-        has_video=any(st=="downloaded" for _,_,st,_,_ in scenes) or bool(render and state in ("preview","uploaded"))
+        has_video=any(st=="downloaded" for _,_,st,_,_ in scenes) or bool(render and state in ("preview","uploaded")) or archived_video
         html=html.replace("data-run-id=",f'data-has-video="{str(has_video).lower()}" data-run-id=',1)
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
     return f"""<div class="studio-intro"><h2>İçerik stüdyosu</h2><p>Kanalı seçin, üretimi başlatın. Araştırma ve ajanlar otomatik çalışır; kararlar size aittir.</p></div>
 <form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
+<form class="batch-start" method="post" action="/studio/batch"><input type="hidden" name="token" value="{token}"><button>Her kanaldan 1 taslak hazırla</button><small>Boş kanallar için araştırma ve fiyat kuyruğu; ücretli üretim başlatılmaz.</small></form>
 {engine_status}
 <div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="videos" aria-pressed="false">Videolar <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
 <div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
@@ -293,6 +297,26 @@ def register(app,auth,check):
             if not c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,content_id)).fetchone():raise HTTPException(409,"Bu içerik zaten otomatik üretimde")
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
+    @app.post("/studio/batch")
+    def batch(token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if not os.getenv("YOUTUBE_DATA_API_KEY") or not os.getenv("LLM_API_KEY") or os.getenv("WORKER_ENABLED")!="true":raise HTTPException(409,"Araştırma ve ajan bağlantıları gerekli")
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            count=0
+            for (chid,) in c.execute("SELECT id FROM channels WHERE platform='YouTube' ORDER BY id LIMIT 4").fetchall():
+                if c.execute("SELECT 1 FROM studio_runs s JOIN contents x ON x.id=s.content_id WHERE x.channel_id=%s AND s.status NOT IN ('failed','rejected','uploaded')",(chid,)).fetchone():continue
+                selected=c.execute("""SELECT x.id FROM contents x WHERE x.channel_id=%s AND x.platform='YouTube' AND x.stage='Fikir'
+                  AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id)
+                  AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id AND j.status IN ('queued','running'))
+                  AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id AND g.status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown','local_running','local_queued'))
+                  ORDER BY x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED""",(chid,)).fetchone()
+                if selected and c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,selected[0])).fetchone():count+=1
+            if not count:raise HTTPException(409,"Uygun yeni fikir yok veya kanalların zaten aktif üretimi var")
+            # Same explicit queue-start semantics as the single-content button.
+            c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
+        return redirect()
+
     @app.post("/studio/{rid}/approve")
     def approve(rid:str,quoted_total:str=Form(...),reviewed:str=Form(""),raise_budget:str=Form(""),approved_day:int=Form(0),approved_month:int=Form(0),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
