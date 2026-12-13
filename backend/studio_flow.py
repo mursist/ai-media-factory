@@ -19,6 +19,10 @@ def migrate(c):
       potential JSONB, render_id TEXT REFERENCES renders(id), publication_id TEXT,
       error TEXT, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
     c.execute("ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ")
+    c.execute("ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS scheduled_day DATE")
+    c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_auto BOOLEAN NOT NULL DEFAULT false")
+    c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_daily INTEGER NOT NULL DEFAULT 1 CHECK(studio_daily BETWEEN 1 AND 2)")
+    c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_auto_montage BOOLEAN NOT NULL DEFAULT false")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS studio_run_active ON studio_runs(content_id) WHERE status NOT IN ('failed','rejected','uploaded')")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS studio_run_id TEXT REFERENCES studio_runs(id)")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS scene_no INTEGER")
@@ -73,12 +77,30 @@ def fail(c,rid,message):
     # Stop only submissions that have not started; keep any uncertain reservation.
     c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','approved','local_planned','local_queued')",(rid,))
 
+def schedule_studio(c):
+    """Create only no-video-spend draft runs, one active run per channel; lock shared controls."""
+    paused,enabled,limit=c.execute("SELECT paused,studio_auto,studio_daily FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()
+    if paused or not enabled or not cloud_mode():return 0
+    day=c.execute("SELECT (now() AT TIME ZONE 'Europe/Istanbul')::date").fetchone()[0]
+    count=0
+    for (chid,) in c.execute("SELECT id FROM channels WHERE platform='YouTube' ORDER BY id LIMIT 4").fetchall():
+        if c.execute("SELECT count(*) FROM studio_runs s JOIN contents x ON x.id=s.content_id WHERE x.channel_id=%s AND (s.created_at AT TIME ZONE 'Europe/Istanbul')::date=%s",(chid,day)).fetchone()[0]>=limit:continue
+        if c.execute("SELECT 1 FROM studio_runs s JOIN contents x ON x.id=s.content_id WHERE x.channel_id=%s AND s.status NOT IN ('failed','rejected','uploaded')",(chid,)).fetchone():continue
+        selected=c.execute("""SELECT x.id FROM contents x WHERE x.channel_id=%s AND x.platform='YouTube' AND x.stage='Fikir'
+          AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id)
+          AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id)
+          AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id)
+          ORDER BY x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED""",(chid,)).fetchone()
+        if selected and c.execute("INSERT INTO studio_runs(id,content_id,scheduled_day) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,selected[0],day)).fetchone():count+=1
+    return count
+
 def tick(run_task):
     # External requests outside database transaction; interrupted read-only work can be restarted.
     with psycopg.connect() as c:
         c.execute("UPDATE studio_runs SET status='research_queued' WHERE status='researching' AND updated_at<now()-interval '10 minutes'")
         c.execute("UPDATE studio_runs SET status='drafts' WHERE status='planning' AND updated_at<now()-interval '10 minutes'")
         if c.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:return
+        schedule_studio(c)
         row=c.execute("""SELECT s.id,s.content_id,s.status,s.pipeline_id,x.title,x.platform,coalesce(ch.language,'English'),coalesce(ch.profile,'{}'::jsonb),x.research_snapshot
           FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id
           WHERE s.status='research_queued' OR (s.status='drafts' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.pipeline_id=s.pipeline_id AND j.status IN ('queued','running')))
@@ -128,7 +150,16 @@ def tick(run_task):
                 if any(st in ("failed","unknown","cancelled") for st,fresh in gs):fail(c,rid,"Sahne işlemi başarısız veya belirsiz; sağlayıcıyı kontrol edin. Otomatik tekrar yok.")
                 elif state=="generating" and any(st=="approved" and not fresh for st,fresh in gs):fail(c,rid,"Üretim onayı zaman aşımı; başlanmamış sahneler durduruldu.")
                 elif state=="generating" and len(gs)==4 and all(st=="downloaded" for st,fresh in gs):
-                    c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
+                    auto=c.execute("SELECT studio_auto_montage FROM factory_settings WHERE id=1").fetchone()[0]
+                    if auto:
+                        row=c.execute("SELECT content_id,plan FROM studio_runs WHERE id=%s",(rid,)).fetchone()
+                        clips=["generated/"+g[0]+".mp4" for g in c.execute("SELECT id FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()]
+                        manifest={"clips":clips,"narration":row[1]["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True,"ai_edit":False,"studio":True}
+                        r=uuid.uuid4().hex
+                        if c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(r,row[0],json.dumps(manifest))).fetchone():
+                            c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(r,rid))
+                        else:c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
+                    else:c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
             elif state=="rendering":
                 st=c.execute("SELECT status FROM renders WHERE id=%s",(render,)).fetchone()
                 if st and st[0] in ("ready","approved"):c.execute("UPDATE studio_runs SET status='preview',updated_at=now() WHERE id=%s",(rid,))
@@ -309,10 +340,13 @@ def panel(c,token,options):
         html=html.replace("data-run-id=",f'data-has-video="{str(has_video).lower()}" data-run-id=',1)
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
+    auto,daily,auto_montage=c.execute("SELECT studio_auto,studio_daily,studio_auto_montage FROM factory_settings WHERE id=1").fetchone()
+    unused=c.execute("SELECT count(*) FROM contents x WHERE x.stage='Fikir' AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id)").fetchone()[0]
     return f"""<div class="studio-intro"><h2>İçerik stüdyosu</h2><p>Kanalı seçin, üretimi başlatın. Araştırma ve ajanlar otomatik çalışır; kararlar size aittir.</p></div>
 <form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
 <form class="batch-start" method="post" action="/studio/batch"><input type="hidden" name="token" value="{token}"><button>Her kanaldan 1 taslak hazırla</button><small>Boş kanallar için araştırma ve fiyat kuyruğu; ücretli üretim başlatılmaz.</small></form>
 {engine_status}
+<details><summary>Günlük otomasyon ve montaj</summary><form method="post" action="/studio/settings"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="auto" value="yes" {'checked' if auto else ''}> Her gün kullanılmamış fikirlerden otomatik taslak hazırla (Groq ve YouTube kota tüketir)</label><label>Kanal başına günlük taslak üst sınırı <select name="daily"><option value="1" {'selected' if daily==1 else ''}>1</option><option value="2" {'selected' if daily==2 else ''}>2</option></select></label><label><input type="checkbox" name="auto_montage" value="yes" {'checked' if auto_montage else ''}> Sahneler hazır olunca ücretsiz teknik montajı otomatik başlat</label><button>Otomasyon ayarlarını kaydet</button></form><p>Kalan fikir havuzu: {unused}. Ücretli video ve yayın her zaman ayrı onay ister. Bilgisayar ve fabrika çalışırken geçerlidir.</p></details>
 <div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="videos" aria-pressed="false">Videolar <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
 <div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
 
@@ -340,6 +374,14 @@ def register(app,auth,check):
             if not c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,content_id)).fetchone():raise HTTPException(409,"Bu içerik zaten otomatik üretimde")
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
+    @app.post("/studio/settings")
+    def settings(auto:str=Form(""),daily:int=Form(1),auto_montage:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if daily not in (1,2) or auto not in ("","yes") or auto_montage not in ("","yes"):raise HTTPException(422)
+        with psycopg.connect() as c:
+            c.execute("UPDATE factory_settings SET studio_auto=%s,studio_daily=%s,studio_auto_montage=%s WHERE id=1",(auto=="yes",daily,auto_montage=="yes"))
+        return redirect()
+
     @app.post("/studio/batch")
     def batch(token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
