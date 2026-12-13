@@ -1,5 +1,5 @@
 """Authenticated publication outbox. Only private YouTube uploads; no public publishing."""
-import json,uuid,re,hashlib
+import json,uuid,re,hashlib,os
 from html import escape
 from fastapi import Form,Depends,Body,HTTPException
 from fastapi.responses import RedirectResponse
@@ -14,6 +14,10 @@ def migrate(c):
       digest TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
       remote_id TEXT, updated_at TIMESTAMPTZ DEFAULT now(), UNIQUE(render_id,channel_id))""")
 
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS release_status TEXT")
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS release_at TIMESTAMPTZ")
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS release_requested_at TIMESTAMPTZ")
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS release_error TEXT")
     c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS performance JSONB")
     c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS metrics_checked_at TIMESTAMPTZ")
     c.execute("""CREATE TABLE IF NOT EXISTS publication_metrics_daily(publication_id TEXT REFERENCES publication_outbox(id), observed_day DATE, metrics JSONB NOT NULL, PRIMARY KEY(publication_id,observed_day))""")
@@ -57,6 +61,33 @@ def register(app,auth,check):
         if status not in ("private_uploaded","unknown","failed") or (status=="private_uploaded" and not re.fullmatch(r"[A-Za-z0-9_-]{11}",str(remote))):raise HTTPException(422)
         with psycopg.connect() as c:
             if not c.execute("UPDATE publication_outbox SET status=%s,remote_id=%s,updated_at=now() WHERE id=%s AND status='uploading'",(status,remote if status=="private_uploaded" else None,data.get("id"))).rowcount:raise HTTPException(409)
+        return {"ok":True}
+
+    @app.post("/release-bridge/claim")
+    def release_claim(token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if os.getenv("YOUTUBE_PUBLIC_ENABLED")!="true":return {"job":None}
+        with psycopg.connect() as c:
+            paused=c.execute("SELECT paused FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()[0]
+            c.execute("UPDATE publication_outbox SET release_status='unknown',release_error='Interrupted release; check YouTube Studio' WHERE release_status='sending' AND updated_at<now()-interval '10 minutes'")
+            if paused:return {"job":None}
+            c.execute("UPDATE publication_outbox SET release_status='expired',release_error='Approval expired; no publication submitted' WHERE release_status='queued' AND (release_requested_at<now()-interval '15 minutes' OR (release_at IS NOT NULL AND release_at<now()+interval '5 minutes'))")
+            row=c.execute("SELECT id,channel_id,remote_id,made_for_kids,synthetic_media,release_at FROM publication_outbox WHERE status='private_uploaded' AND release_status='queued' AND remote_id IS NOT NULL ORDER BY release_requested_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+            if not row:return {"job":None}
+            c.execute("UPDATE publication_outbox SET release_status='sending',updated_at=now() WHERE id=%s",(row[0],))
+        job=dict(zip(("id","channel_id","remote_id","made_for_kids","synthetic_media","release_at"),row))
+        if job["release_at"]:job["release_at"]=job["release_at"].isoformat()
+        return {"job":job}
+
+    @app.post("/release-bridge/report")
+    def release_report(data:dict=Body(...),expected:str=Depends(auth)):
+        check(str(data.get("token","")),expected)
+        state=data.get("status")
+        if state not in ("public","scheduled","failed","unknown"):raise HTTPException(422)
+        error=data.get("error")
+        if error is not None and (not isinstance(error,str) or len(error)>200):raise HTTPException(422)
+        with psycopg.connect() as c:
+            if not c.execute("UPDATE publication_outbox SET release_status=%s,release_error=%s,metrics_checked_at=NULL,updated_at=now() WHERE id=%s AND release_status='sending'",(state,error,data.get("id"))).rowcount:raise HTTPException(409)
         return {"ok":True}
 
     @app.post("/metrics-bridge/claim")
