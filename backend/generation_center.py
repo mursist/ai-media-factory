@@ -1,5 +1,5 @@
 """Paid scene queue: explicit quote approval, conservative credit reservations, no replay of unknown submissions."""
-import json,uuid,re
+import json,uuid,re,os
 from decimal import Decimal,InvalidOperation
 from html import escape
 from fastapi import Depends,Form,HTTPException,Body
@@ -89,10 +89,12 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='unknown',error='Interrupted submission; reconcile with provider',updated_at=now() WHERE status='submitting' AND updated_at<now()-interval '10 minutes'")
             c.execute("UPDATE generations SET status='quote_queued',updated_at=now() WHERE status='quoting' AND updated_at<now()-interval '5 minutes'")
             c.execute("UPDATE generations SET status='submitted',updated_at=now() WHERE status='polling' AND updated_at<now()-interval '5 minutes'")
+            cloud=os.getenv("AF_LOCAL_BACKEND")=="cloud"
+            inflight=c.execute("SELECT count(*) FROM generations WHERE status IN ('submitting','submitted','polling')").fetchone()[0] if cloud else 0
             row=c.execute("""SELECT id,prompt,duration,status,cost,job_id,provider_model FROM generations
               WHERE (status='quote_queued' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='quotes'))) OR (status='submitted' AND updated_at<now()-interval '20 seconds')
               OR (status='approved' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='generating')) AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=generations.studio_run_id AND bad.status IN ('failed','unknown','cancelled')) AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
-              ORDER BY CASE status WHEN 'submitted' THEN 0 WHEN 'quote_queued' THEN 1 ELSE 2 END,updated_at FOR UPDATE SKIP LOCKED LIMIT 1""",(paused,)).fetchone()
+              ORDER BY CASE WHEN %s AND status='approved' THEN -1 WHEN status='submitted' THEN 0 WHEN status='quote_queued' THEN 1 ELSE 2 END,updated_at FOR UPDATE SKIP LOCKED LIMIT 1""",(paused or (cloud and inflight>=2),cloud)).fetchone()
             if not row:return {"job":None}
             rid,prompt,duration,state,cost,jid,model=row
             if state=="approved":
