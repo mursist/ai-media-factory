@@ -16,6 +16,7 @@ def migrate(c):
       narration TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'quote_queued',
       cost NUMERIC(12,3), reserved_at TIMESTAMPTZ, job_id TEXT, error TEXT,
       created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS provider_model TEXT NOT NULL DEFAULT 'seedance_2_5'")
     # Native studio migration replaces the legacy index with per-run scene uniqueness.
 
 def money(value):
@@ -86,18 +87,18 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='unknown',error='Interrupted submission; reconcile with provider',updated_at=now() WHERE status='submitting' AND updated_at<now()-interval '10 minutes'")
             c.execute("UPDATE generations SET status='quote_queued',updated_at=now() WHERE status='quoting' AND updated_at<now()-interval '5 minutes'")
             c.execute("UPDATE generations SET status='submitted',updated_at=now() WHERE status='polling' AND updated_at<now()-interval '5 minutes'")
-            row=c.execute("""SELECT id,prompt,duration,status,cost,job_id FROM generations
+            row=c.execute("""SELECT id,prompt,duration,status,cost,job_id,provider_model FROM generations
               WHERE (status='quote_queued' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='quotes'))) OR (status='submitted' AND updated_at<now()-interval '20 seconds')
               OR (status='approved' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='generating')) AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=generations.studio_run_id AND bad.status IN ('failed','unknown','cancelled')) AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
               ORDER BY CASE status WHEN 'submitted' THEN 0 WHEN 'quote_queued' THEN 1 ELSE 2 END,updated_at FOR UPDATE SKIP LOCKED LIMIT 1""",(paused,)).fetchone()
             if not row:return {"job":None}
-            rid,prompt,duration,state,cost,jid=row
+            rid,prompt,duration,state,cost,jid,model=row
             if state=="approved":
                 ud,um=usage(c)
                 if ud>d or um>m:return {"job":None}
             new={"quote_queued":"quoting","approved":"submitting","submitted":"polling"}[state]
             c.execute("UPDATE generations SET status=%s,updated_at=now() WHERE id=%s",(new,rid))
-        return {"job":{"id":rid,"prompt":prompt,"duration":duration,"action":new,"cost":str(cost) if cost is not None else None,"job_id":jid}}
+        return {"job":{"id":rid,"prompt":prompt,"duration":duration,"action":new,"cost":str(cost) if cost is not None else None,"job_id":jid,"model":model}}
     @app.post("/bridge/report")
     def report(data:dict=Body(...),expected:str=Depends(auth)):
         check(str(data.get("token","")),expected)
