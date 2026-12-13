@@ -143,6 +143,30 @@ def upload_private(j):
     except Exception as exc:print("YouTube:",type(exc).__name__,flush=True)
     call("/publication-bridge/report",{"id":j["id"],"status":status,"remote_id":remote})
 
+def refresh_metrics(j):
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request as GoogleRequest
+    from googleapiclient.discovery import build
+    from youtube_channel import SCOPES,store
+    cid=j["channel_id"]
+    secret_dir=config().get("YOUTUBE_TOKEN_DIR","")
+    if not secret_dir:raise ValueError("Token directory missing")
+    p=Path(secret_dir)/(cid+".json")
+    c=Credentials.from_authorized_user_file(str(p),SCOPES)
+    if c.expired and c.refresh_token:c.refresh(GoogleRequest())
+    if not c.valid:raise ValueError("OAuth expired")
+    yt=build("youtube","v3",credentials=c,cache_discovery=False)
+    items=yt.channels().list(part="id",mine=True,maxResults=50).execute().get("items",[])
+    if len(items)!=1 or items[0]["id"]!=cid:raise ValueError("Wrong channel")
+    store(p,c.to_json())
+    videos=yt.videos().list(part="snippet,statistics,status",id=j["remote_id"]).execute().get("items",[])
+    if len(videos)!=1 or videos[0]["snippet"]["channelId"]!=cid:raise ValueError("Wrong video")
+    v=videos[0];stats=v.get("statistics",{})
+    metrics={"privacy":v["status"]["privacyStatus"]}
+    for source,target in (("viewCount","views"),("likeCount","likes"),("commentCount","comments")):
+        if source in stats:metrics[target]=int(stats[source])
+    call("/metrics-bridge/report",{"id":j["id"],"metrics":metrics})
+
 def main():
     if os.name=="nt":
         import msvcrt
@@ -157,6 +181,8 @@ def main():
             if config().get("YOUTUBE_BRIDGE_ENABLED","false").lower()=="true":
                 j=call("/publication-bridge/claim",{},True)["job"]
                 if j:upload_private(j)
+                j=call("/metrics-bridge/claim",{},True)["job"]
+                if j:refresh_metrics(j)
         except Exception as exc:print("Bridge:",type(exc).__name__,flush=True)
         time.sleep(10)
 if __name__=="__main__":main()
