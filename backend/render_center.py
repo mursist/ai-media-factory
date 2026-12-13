@@ -93,6 +93,8 @@ def register(app,auth,check):
         with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
         if digest!=row[1]: raise HTTPException(409,"Video changed; render again")
         with psycopg.connect() as conn:
+            report=conn.execute("SELECT quality_report FROM renders WHERE id=%s FOR UPDATE",(rid,)).fetchone()[0]
+            if report and report.get("errors"):raise HTTPException(409,"Technical QC failed")
             conn.execute("UPDATE renders SET status='approved' WHERE id=%s AND status='ready'",(rid,))
         return RedirectResponse("/",303)
 
