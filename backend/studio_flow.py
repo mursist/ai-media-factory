@@ -152,8 +152,8 @@ def panel(c,token,options):
         if state in ("quotes","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
-    return f"""<h2>Tek tuşlu üretim</h2><p>İçeriği seçin; araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
-<form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{options}</select><button>İçeriği otomatik hazırla</button></form>
+    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
+<form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required><option value="0">Sistem sıradaki fikri seçsin</option>{options}</select><button>İçeriği otomatik hazırla</button></form>
 <div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
 
 def register(app,auth,check):
@@ -168,6 +168,10 @@ def register(app,auth,check):
         if not os.getenv("YOUTUBE_DATA_API_KEY") or not os.getenv("LLM_API_KEY") or os.getenv("WORKER_ENABLED")!="true":raise HTTPException(409,"Araştırma ve Groq bağlantıları gerekli")
         with psycopg.connect() as c:
             c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            if content_id==0:
+                selected=c.execute("""SELECT x.id FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.platform=\'YouTube\' AND x.stage=\'Fikir\' AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id AND j.status IN (\'queued\',\'running\')) AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id AND g.status IN (\'quote_queued\',\'quoting\',\'quoted\',\'approved\',\'submitting\',\'submitted\',\'polling\',\'unknown\')) ORDER BY (SELECT count(*) FROM studio_runs s JOIN contents old ON old.id=s.content_id WHERE old.channel_id=x.channel_id),x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED""").fetchone()
+                if not selected:raise HTTPException(409,"Yeni kullanılmamış fikir yok; mevcut bir fikri seçin")
+                content_id=selected[0]
             if not c.execute("SELECT id FROM contents WHERE id=%s AND platform='YouTube' AND channel_id IS NOT NULL FOR UPDATE",(content_id,)).fetchone():raise HTTPException(404,"Kanal atanmış içerik seçin")
             if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut görev zinciri sürüyor")
             if c.execute("SELECT 1 FROM generations WHERE content_id=%s AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut sahne işlemi var")
