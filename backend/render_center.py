@@ -68,9 +68,9 @@ def register(app,auth,check):
         except (ValueError,OSError): raise HTTPException(404)
         return p,row
     @app.get("/renders/{rid}/video")
-    def video(rid:str,expected:str=Depends(auth)):
+    def video(rid:str,inline:bool=False,expected:str=Depends(auth)):
         p,row=lookup(rid)
-        return FileResponse(p,media_type="video/mp4",filename="final.mp4")
+        return FileResponse(p,media_type="video/mp4",filename="final.mp4",content_disposition_type="inline" if inline else "attachment")
     @app.get("/renders/{rid}/cover")
     def cover(rid:str,expected:str=Depends(auth)):
         lookup(rid)
