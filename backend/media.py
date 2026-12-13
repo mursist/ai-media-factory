@@ -15,7 +15,7 @@ def assemble(clips, output, voice=None, captions=None, preserve_audio=False):
         root=Path(temp)
         for i,clip in enumerate(clips):
             args=["ffmpeg","-nostdin","-v","error","-i",str(clip)]
-            audio=preserve_audio and voice is None
+            audio=preserve_audio
             if audio:
                 probe=subprocess.run(["ffprobe","-v","error","-select_streams","a:0","-show_entries","stream=index","-of","csv=p=0",str(clip)],capture_output=True,text=True,check=True,timeout=30)
                 if probe.stdout.strip():
@@ -30,10 +30,12 @@ def assemble(clips, output, voice=None, captions=None, preserve_audio=False):
         merged=root/"merged.mp4"
         run(["ffmpeg","-nostdin","-v","error","-f","concat","-safe","1","-i",str(listing),"-c","copy",str(merged)])
         args=["ffmpeg","-nostdin","-v","error","-i",str(merged)]
-        if voice:
+        if voice and preserve_audio:
+            args+=["-i",str(Path(voice).resolve(strict=True)),"-filter_complex","[0:a:0]volume=0.23[amb];[1:a:0]apad[voice];[amb][voice]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]","-map","0:v","-map","[a]","-shortest","-c:a","aac"]
+        elif voice:
             args+=["-i",str(Path(voice).resolve(strict=True)),"-map","0:v","-map","1:a:0","-af","apad","-shortest","-c:a","aac"]
         elif preserve_audio:
-            args+=["-map","0:v","-map","0:a:0","-c:a","aac"]
+            args+=["-map","0:v","-map","0:a:0","-af","loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000","-c:a","aac","-shortest"]
         else:
             args+=["-map","0:v","-an"]
         if captions:
