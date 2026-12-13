@@ -113,7 +113,7 @@ def tick():
                 from captions import transcribe
                 captions=root/"captions.srt";transcribe(voice,captions,m["language"])
         from media import assemble
-        out=root/"final.mp4";assemble(clips,out,voice,captions)
+        out=root/"final.mp4";assemble(clips,out,voice,captions,preserve_audio=m.get('preserve_audio',False))
         # Actual video frame, not an unrelated or misleading thumbnail.
         subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(out),"-frames:v","1","-vf","scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2","-q:v","2",str(root/"cover.jpg")],check=True,timeout=60)
         with out.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
