@@ -20,7 +20,13 @@ def request(path,data=None,binary=False,timeout=20):
     if len(raw)>32*1024*1024:raise ValueError("Local API response too large")
     return raw if binary else json.loads(raw)
 
+def engine_name():
+    return "mac_wan" if os.getenv("AF_LOCAL_BACKEND")=="mac_wan" else "local"
+
 def ready():
+    if engine_name()=="mac_wan":
+        import mac_motion
+        return mac_motion.ready()
     try:
         info=request("/object_info/CheckpointLoaderSimple",timeout=3)
         return MODEL in info["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
@@ -73,24 +79,38 @@ def make_clip(gid,prompt,duration):
 
 def tick():
     if not ready():return False
+    engine=engine_name()
     with psycopg.connect() as c:
-        if c.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:return False
-        c.execute("UPDATE generations SET status='failed',error='Local generation interrupted; review ComfyUI queue',updated_at=now() WHERE status='local_running' AND updated_at<now()-interval '30 minutes'")
-        # Serialize GPU workloads through the factory settings row.
         c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+        if c.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:return False
+        c.execute("UPDATE generations SET status='failed',error='Local generation interrupted; inspect engine before retry',updated_at=now() WHERE status='local_running' AND engine=%s AND updated_at<now()-interval '30 minutes'",(engine,))
         if c.execute("SELECT 1 FROM generations WHERE status='local_running' LIMIT 1").fetchone():return False
-        row=c.execute("""SELECT g.id,g.prompt,g.duration FROM generations g JOIN studio_runs s ON s.id=g.studio_run_id
-          WHERE g.status='local_queued' AND s.status='generating' AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=s.id AND bad.status IN ('failed','unknown','cancelled'))
-          ORDER BY g.created_at,g.scene_no FOR UPDATE OF g SKIP LOCKED LIMIT 1""").fetchone()
+        row=c.execute("""SELECT g.id,g.prompt,g.duration,g.studio_run_id,g.scene_no FROM generations g JOIN studio_runs s ON s.id=g.studio_run_id
+          WHERE g.status='local_queued' AND g.engine=%s AND s.status='generating' AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=s.id AND bad.status IN ('failed','unknown','cancelled'))
+          AND NOT EXISTS(SELECT 1 FROM generations earlier WHERE earlier.studio_run_id=g.studio_run_id AND earlier.scene_no<g.scene_no AND earlier.status<>'downloaded')
+          ORDER BY g.created_at,g.scene_no FOR UPDATE OF g SKIP LOCKED LIMIT 1""",(engine,)).fetchone()
         if not row:return False
-        c.execute("UPDATE generations SET status='local_running',updated_at=now() WHERE id=%s",(row[0],))
+        gid,prompt,duration,rid,scene=row
+        previous=None
+        if scene>1 and engine=="mac_wan":
+            prev=c.execute("SELECT id FROM generations WHERE studio_run_id=%s AND scene_no=%s AND engine=%s AND status='downloaded'",(rid,scene-1,engine)).fetchone()
+            if not prev:raise RuntimeError("Missing preceding scene")
+            previous=prev[0]
+        c.execute("UPDATE generations SET status='local_running',updated_at=now() WHERE id=%s",(gid,))
+    def heartbeat():
+        with psycopg.connect() as c:
+            if not c.execute("UPDATE generations SET updated_at=now() WHERE id=%s AND status='local_running'",(gid,)).rowcount:raise RuntimeError("Scene no longer running")
     try:
-        make_clip(*row);state,error="downloaded",None
+        if engine=="mac_wan":
+            import mac_motion
+            mac_motion.make_clip(gid,prompt,duration,previous,heartbeat)
+        else:make_clip(gid,prompt,duration)
+        state,error="downloaded",None
     except Exception as exc:
         state,error="failed","Yerel motor: "+type(exc).__name__
-        print(error,flush=True)
+        print(error, str(exc)[:200] if isinstance(exc,(RuntimeError,TimeoutError)) else "",flush=True)
     with psycopg.connect() as c:
-        c.execute("UPDATE generations SET status=%s,error=%s,updated_at=now() WHERE id=%s AND status='local_running'",(state,error,row[0]))
+        c.execute("UPDATE generations SET status=%s,error=%s,updated_at=now() WHERE id=%s AND status='local_running'",(state,error,gid))
     return True
 
 if __name__=="__main__":
