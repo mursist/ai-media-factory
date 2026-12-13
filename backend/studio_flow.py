@@ -139,6 +139,12 @@ def panel(c,token,options):
         if stats and "peak_views" in stats:
             html+=f'<p>En yüksek örnek izlenmesi: {stats["peak_views"]:,} · 100 bin ve üzeri örnek: {stats["high_view_examples"]} · Bu sonuçlar kendi videomuzun izlenme tahmini değildir.</p>'
             if not stats["high_view_examples"]:html+='<p><b>Talep kanıtı sınırlı:</b> Bu örneklemde 100 bin izlenmeye ulaşan video yok; ücretli üretim yerine yerel demo önerilir.</p>'
+        snapshot=c.execute("SELECT research_snapshot FROM contents WHERE id=(SELECT content_id FROM studio_runs WHERE id=%s)",(rid,)).fetchone()
+        if snapshot and isinstance(snapshot[0],dict):
+            examples=[v for v in snapshot[0].get("videos",[]) if isinstance(v,dict) and re.fullmatch(r"[A-Za-z0-9_-]{11}",str(v.get("id","")))]
+            examples.sort(key=lambda v:v.get("views") or 0,reverse=True)
+            if examples:
+                html+='<details><summary>İzlenme kanıtları · YouTube örnekleri</summary><p>Örnekleri açıp gerçekten aynı formatta olduklarını kontrol edin. Başlık veya senaryo kopyalanmaz.</p><div class="evidence-grid">'+''.join(f'<a class="evidence-item" target="_blank" rel="noopener noreferrer" href="https://www.youtube.com/watch?v={escape(v["id"])}"><b>{escape(str(v.get("title","Başlık yok")))}</b><small>{escape(str(v.get("channel","")))}</small><span>{(v.get("views") or 0):,} izlenme · günlük ort. {(v.get("average_views_per_day") or 0):,}</span></a>' for v in examples[:6])+'</div></details>'
         if pid:
             done=c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s AND status='completed'",(pid,)).fetchone()[0]
             html+=f'<p>AI ajanları: {done}/8</p><progress max="8" value="{done}"></progress>'
