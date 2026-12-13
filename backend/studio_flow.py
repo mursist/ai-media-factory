@@ -97,7 +97,7 @@ def tick(run_task):
                 with psycopg.connect() as c:
                     local=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
                     for n,scene in enumerate(plan["scenes"],1):
-                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],"local" if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None))
+                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],local_engine.engine_name() if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None))
                     c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
         except Exception as exc:
             with psycopg.connect() as c:fail(c,rid,"Araştırma veya üretim planı tamamlanamadı: "+type(exc).__name__)
@@ -132,8 +132,10 @@ def panel(c,token,options):
     channel_choices='<option value="0">Tüm kanallar · otomatik seçim</option>'+''.join(f'<option value="{cid}">{escape(name)}</option>' for cid,name in channel_rows)
     configured=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
     local_ready=configured and local_engine.ready()
+    mac_motion=local_engine.engine_name()=="mac_wan"
+    engine_tag="Wan 2.2 / MLX" if mac_motion else "SDXL / GPU"
     engine_label="Hazır · 0 Higgsfield kredisi" if local_ready else "Başlatılıyor veya model henüz erişilemiyor" if configured else "Kurulum bekleniyor"
-    engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>Yerel üretim motoru</b><small>{engine_label}</small></div><span class="engine-tag">SDXL / GPU</span></div>'
+    engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>Yerel üretim motoru</b><small>{engine_label}</small></div><span class="engine-tag">{engine_tag}</span></div>'
     for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\') FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
         category="approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state in ("uploaded","rejected") else "attention" if state=="failed" else "active"
         html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
@@ -163,16 +165,16 @@ def panel(c,token,options):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
         if state in ("quotes","local_review") and len(scenes)==4:
             html+=form("refresh_research","Talebi daha geniş araştır")
-            html+='<p><b>Yerel demo · 0 Higgsfield kredisi:</b> SDXL görselleri ve sinematik kamera hareketleri. Nesne animasyonu değildir; yayın kalitesi ayrıca incelenmeli.</p>'
+            html+='<p><b>Yerel Wan 2.2 · 0 kredi:</b> Dört gerçek hareketli sahne, önceki sahnenin son karesiyle devamlılık. 432 × 768 taslak; kaliteyi izleyerek doğrulayın.</p>' if mac_motion else '<p><b>Yerel demo · 0 Higgsfield kredisi:</b> SDXL görselleri ve sinematik kamera hareketleri. Nesne animasyonu değildir; yayın kalitesi ayrıca incelenmeli.</p>'
             if local_ready:
-                html+=form("local","Yerel demoyu üret · 0 kredi",'<label><input type="checkbox" name="reviewed" value="yes" required> Yerel önizleme üretimini onaylıyorum</label>')
+                html+=form("local","Hareketli video üret · 0 kredi" if mac_motion else "Yerel demoyu üret · 0 kredi",'<label><input type="checkbox" name="reviewed" value="yes" required> Yerel önizleme üretimini onaylıyorum</label>')
             else:
                 html+='<p>Yerel motor hazırlanıyor. Hazır olduğunda üretim onayı bu ekranda açılacak. Kurulum sürerken taslağı durdurmayın.</p>'
-            if state=="local_review":html+=form("paid_quote","Premium fiyatı sorgula")
+            if state=="local_review" and not mac_motion:html+=form("paid_quote","Premium fiyatı sorgula")
         evidence=bool(stats and stats.get("high_view_examples",0)>0)
         if state=="quotes" and not evidence:
             html+='<p><b>Premium beklemede:</b> En az bir 100 bin izlenmeli araştırma örneği gerekli. İlgili örneklerin gerçekten aynı formatta olduğunu siz de kontrol edin. Yerel önizleme serbest.</p>'
-        if state=="quotes" and evidence and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
+        if state=="quotes" and not mac_motion and evidence and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
             if all(x[4] for x in scenes):
@@ -190,7 +192,8 @@ def panel(c,token,options):
             local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
             if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
-            html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
+            if os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" and mac_motion:html+='<p>YouTube bağlantısı kapalı. Demoyu indirip izleyebilirsiniz.</p>'
+            else:html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
         if state=="uploaded" and pub:
             remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
             if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
@@ -336,14 +339,14 @@ def register(app,auth,check):
     def local(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes":raise HTTPException(422,"Yerel demo onayı gerekli")
-        if os.getenv("LOCAL_ENGINE_ENABLED","false")!="true" or not local_engine.ready():raise HTTPException(409,"ComfyUI veya SDXL modeli hazır değil")
+        if os.getenv("LOCAL_ENGINE_ENABLED","false")!="true" or not local_engine.ready():raise HTTPException(409,"Yerel üretim motoru hazır değil")
         with psycopg.connect() as c:
             c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
             run=c.execute("SELECT status FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
             if not run or run[0] not in ("quotes","local_review"):raise HTTPException(409,"Üretim zaten başlamış")
             rows=c.execute("SELECT status,reserved_at,job_id FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
             if len(rows)!=4 or any(st not in ("local_planned","quoted","quote_queued") or reserved or job for st,reserved,job in rows):raise HTTPException(409,"Önce mevcut sağlayıcı işlemini kontrol edin")
-            c.execute("UPDATE generations SET engine='local',status='local_queued',cost=0,updated_at=now() WHERE studio_run_id=%s",(rid,))
+            c.execute("UPDATE generations SET engine=%s,status='local_queued',cost=0,updated_at=now() WHERE studio_run_id=%s",(local_engine.engine_name(),rid))
             c.execute("UPDATE studio_runs SET status='generating',updated_at=now() WHERE id=%s",(rid,))
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
@@ -351,6 +354,7 @@ def register(app,auth,check):
     @app.post("/studio/{rid}/paid_quote")
     def paid_quote(rid:str,token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
+        if local_engine.engine_name()=="mac_wan":raise HTTPException(409,"Premium üretim Mac modunda kapalı")
         with psycopg.connect() as c:
             get(c,rid,"local_review")
             rows=c.execute("SELECT status,reserved_at,job_id FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
