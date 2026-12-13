@@ -31,7 +31,7 @@ def panel(conn,token,options):
     for rid,title,status,error in rows:
         action=""
         if status in ("ready","approved"):
-            action=f'<a href="/renders/{rid}/video">MP4 indir / izle</a>'
+            action=f'<a href="/renders/{rid}/video">MP4 indir / izle</a> · <a href="/renders/{rid}/cover">Kapak görseli</a>'
         if status=="ready":
             action+=f'<form method="post" action="/renders/{rid}/approve"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="reviewed" value="yes" required> Videoyu izledim ve kontrol ettim</label><button>Yerel videoyu onayla</button></form>'
         cards.append(f"<article><b>{escape(title)}</b><p>{escape(status)} · {escape(error or '')}</p>{action}</article>")
@@ -69,6 +69,12 @@ def register(app,auth,check):
     def video(rid:str,expected:str=Depends(auth)):
         p,row=lookup(rid)
         return FileResponse(p,media_type="video/mp4",filename="final.mp4")
+    @app.get("/renders/{rid}/cover")
+    def cover(rid:str,expected:str=Depends(auth)):
+        lookup(rid)
+        try:p=inside("renders/"+rid+"/cover.jpg",{".jpg"})
+        except (ValueError,OSError):raise HTTPException(404,"Cover unavailable for this render")
+        return FileResponse(p,media_type="image/jpeg",filename="cover.jpg")
     @app.post("/renders/{rid}/approve")
     def approve(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
@@ -102,6 +108,8 @@ def tick():
                 captions=root/"captions.srt";transcribe(voice,captions,m["language"])
         from media import assemble
         out=root/"final.mp4";assemble(clips,out,voice,captions)
+        # Actual video frame, not an unrelated or misleading thumbnail.
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(out),"-frames:v","1","-vf","scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2","-q:v","2",str(root/"cover.jpg")],check=True,timeout=60)
         with out.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
         status,error="ready",None
     except Exception as exc:
