@@ -149,6 +149,8 @@ def panel(c,token,options):
         if state=="uploaded" and pub:
             remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
             if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
+        if state=="failed" and pid and not scenes and not render and not pub:
+            html+=form("resume","Başarısız adımdan devam et")
         if state in ("quotes","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
@@ -255,4 +257,26 @@ def register(app,auth,check):
             if not row or row[0] not in ("quotes","montage_review","preview"):raise HTTPException(409)
             c.execute("UPDATE studio_runs SET status='rejected',updated_at=now() WHERE id=%s",(rid,))
             c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted')",(rid,))
+        return redirect()
+
+    @app.post("/studio/{rid}/resume")
+    def resume(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            row=c.execute("SELECT content_id,status,pipeline_id,render_id,publication_id FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            if not row or row[1]!="failed" or not row[2] or row[3] or row[4]:raise HTTPException(409,"Yalnızca başarısız metin aşaması tekrar başlatılabilir")
+            cid,_,pid,_,_=row
+            c.execute("SELECT id FROM contents WHERE id=%s FOR UPDATE",(cid,))
+            if c.execute("SELECT 1 FROM generations WHERE studio_run_id=%s",(rid,)).fetchone():raise HTTPException(409,"Sahne işlemi mevcut; otomatik tekrar yapılamaz")
+            if c.execute("SELECT 1 FROM studio_runs WHERE content_id=%s AND id<>%s AND status NOT IN ('failed','rejected','uploaded')",(cid,rid)).fetchone():raise HTTPException(409,"Başka üretim mevcut")
+            if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(cid,)).fetchone():raise HTTPException(409,"Mevcut görevler sürüyor")
+            jobs=c.execute("SELECT id,status,result FROM jobs WHERE pipeline_id=%s ORDER BY id FOR UPDATE",(pid,)).fetchall()
+            if len(jobs)!=8:raise HTTPException(409,"Eksik görev zinciri")
+            for jid,status,result in jobs:
+                if status=="failed" or (status=="cancelled" and result=="Upstream task did not complete"):
+                    c.execute("UPDATE jobs SET status='queued',result=NULL,started_at=NULL,finished_at=NULL WHERE id=%s",(jid,))
+                elif status!="completed":raise HTTPException(409,"Manuel iptal edilen görevler yeniden başlatılmaz")
+            c.execute("UPDATE studio_runs SET status='drafts',error=NULL,updated_at=now() WHERE id=%s",(rid,))
+            c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
