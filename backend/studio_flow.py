@@ -1,0 +1,244 @@
+"""Owner-controlled one-click production runs. No automatic paid approval or public publication."""
+import os,json,uuid,re,hashlib,statistics
+from html import escape
+from decimal import Decimal
+from fastapi import Depends,Form,HTTPException
+from fastapi.responses import RedirectResponse
+import psycopg
+import planner,generation_center
+from research import research
+from render_center import inside
+
+def migrate(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS studio_runs (
+      id TEXT PRIMARY KEY, content_id BIGINT NOT NULL REFERENCES contents(id),
+      status TEXT NOT NULL DEFAULT 'research_queued', pipeline_id TEXT, plan JSONB,
+      potential JSONB, render_id TEXT REFERENCES renders(id), publication_id TEXT,
+      error TEXT, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS studio_run_active ON studio_runs(content_id) WHERE status NOT IN ('failed','rejected','uploaded')")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS studio_run_id TEXT REFERENCES studio_runs(id)")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS scene_no INTEGER")
+    c.execute("DROP INDEX IF EXISTS generation_active")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS generation_manual_active ON generations(content_id) WHERE studio_run_id IS NULL AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS generation_scene_unique ON generations(studio_run_id,scene_no) WHERE studio_run_id IS NOT NULL")
+
+def plan_from_text(raw):
+    """Treat model output as untrusted; accept only bounded, explicitly typed fields."""
+    raw=raw.strip()
+    if raw.startswith('```'):
+        raw=re.sub(r"^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$","",raw,flags=re.I).strip()
+    data=json.loads(raw)
+    if not isinstance(data,dict):raise ValueError("Object required")
+    def string(key,maxlen,allow_empty=False):
+        v=data.get(key)
+        if not isinstance(v,str) or len(v.encode("utf-8"))>maxlen or (not allow_empty and not v.strip()):raise ValueError(key)
+        return v.strip()
+    title=string("title",100);description=string("description",4000);narration=string("narration",200,True)
+    rationale=string("potential",1500)
+    scenes=data.get("scenes")
+    if not isinstance(scenes,list) or len(scenes)!=4:raise ValueError("Four scenes required")
+    clean=[]
+    for v in scenes:
+        if not isinstance(v,dict) or type(v.get("duration")) is not int or v["duration"]!=5:raise ValueError("Five-second clips required")
+        p=v.get("prompt")
+        if not isinstance(p,str) or not 30<=len(p.strip())<=3500 or p.lstrip().startswith("-"):raise ValueError("Invalid prompt")
+        clean.append({"duration":5,"prompt":p.strip()})
+    if len(narration.split())>36:raise ValueError("Narration too long")
+    return {"title":title,"description":description,"potential":rationale,"narration":narration,"scenes":clean}
+
+def potential(snapshot):
+    videos=snapshot.get("videos",[])
+    vals=[v["average_views_per_day"] for v in videos if isinstance(v.get("average_views_per_day"),(int,float))]
+    return {"sample":len(videos),"median_views_per_day":round(statistics.median(vals)) if vals else None,"retrieved_at":snapshot.get("retrieved_at"),"method":"Recent YouTube search sample; not a prediction or a probability of virality."}
+
+def fail(c,rid,message):
+    c.execute("UPDATE studio_runs SET status='failed',error=%s,updated_at=now() WHERE id=%s",(message,rid))
+    # Stop only submissions that have not started; keep any uncertain reservation.
+    c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','approved')",(rid,))
+
+def tick(run_task):
+    # External requests outside database transaction; interrupted read-only work can be restarted.
+    with psycopg.connect() as c:
+        c.execute("UPDATE studio_runs SET status='research_queued' WHERE status='researching' AND updated_at<now()-interval '10 minutes'")
+        c.execute("UPDATE studio_runs SET status='drafts' WHERE status='planning' AND updated_at<now()-interval '10 minutes'")
+        if c.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:return
+        row=c.execute("""SELECT s.id,s.content_id,s.status,s.pipeline_id,x.title,x.platform,coalesce(ch.language,'English'),coalesce(ch.profile,'{}'::jsonb),x.research_snapshot
+          FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id
+          WHERE s.status='research_queued' OR (s.status='drafts' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.pipeline_id=s.pipeline_id AND j.status IN ('queued','running')))
+          ORDER BY s.created_at FOR UPDATE OF s SKIP LOCKED LIMIT 1""").fetchone()
+        if row:c.execute("UPDATE studio_runs SET status=%s,updated_at=now() WHERE id=%s",("researching" if row[2]=="research_queued" else "planning",row[0]))
+    if row:
+        rid,cid,state,pid,title,platform,language,profile,snapshot=row
+        try:
+            if state=="research_queued":
+                # Real search evidence; stop rather than fabricate on API failure.
+                snap=research(title)
+                stats=potential(snap)
+                with psycopg.connect() as c:
+                    c.execute("SELECT id FROM contents WHERE id=%s FOR UPDATE",(cid,))
+                    if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(cid,)).fetchone():raise RuntimeError("Active drafts exist")
+                    c.execute("UPDATE contents SET research_snapshot=%s::jsonb,stage='Araştırma' WHERE id=%s",(json.dumps(snap),cid))
+                    pid=planner.enqueue(c,cid)
+                    c.execute("UPDATE studio_runs SET status='drafts',pipeline_id=%s,potential=%s::jsonb,updated_at=now() WHERE id=%s",(pid,json.dumps(stats),rid))
+            else:
+                with psycopg.connect() as c:
+                    drafts=c.execute("SELECT agent,status,result FROM jobs WHERE pipeline_id=%s ORDER BY id",(pid,)).fetchall()
+                if len(drafts)!=8 or any(x[1]!="completed" for x in drafts):raise RuntimeError("Draft chain incomplete")
+                context={a:(text or "")[:2400] for a,st,text in drafts}
+                context["youtube_research_snapshot"]=json.dumps(snapshot or {},ensure_ascii=False)[:4000]
+                plan=plan_from_text(run_task("DIRECTOR",title,platform,language,context=context,profile=profile))
+                with psycopg.connect() as c:
+                    for n,scene in enumerate(plan["scenes"],1):
+                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration) VALUES (%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"]))
+                    c.execute("UPDATE studio_runs SET status='quotes',plan=%s::jsonb,updated_at=now() WHERE id=%s",(json.dumps(plan,ensure_ascii=False),rid))
+        except Exception as exc:
+            with psycopg.connect() as c:fail(c,rid,"Araştırma veya üretim planı tamamlanamadı: "+type(exc).__name__)
+    with psycopg.connect() as c:
+        for rid,state,render,pub in c.execute("SELECT id,status,render_id,publication_id FROM studio_runs WHERE status IN ('quotes','generating','rendering','uploading') FOR UPDATE SKIP LOCKED").fetchall():
+            if state in ("quotes","generating"):
+                gs=c.execute("SELECT status,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()
+                if any(st in ("failed","unknown","cancelled") for st,fresh in gs):fail(c,rid,"Sahne işlemi başarısız veya belirsiz; sağlayıcıyı kontrol edin. Otomatik tekrar yok.")
+                elif state=="generating" and any(st=="approved" and not fresh for st,fresh in gs):fail(c,rid,"Üretim onayı zaman aşımı; başlanmamış sahneler durduruldu.")
+                elif state=="generating" and len(gs)==4 and all(st=="downloaded" for st,fresh in gs):
+                    c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
+            elif state=="rendering":
+                st=c.execute("SELECT status FROM renders WHERE id=%s",(render,)).fetchone()
+                if st and st[0] in ("ready","approved"):c.execute("UPDATE studio_runs SET status='preview',updated_at=now() WHERE id=%s",(rid,))
+                elif st and st[0]=="failed":fail(c,rid,"Montaj başarısız; dosyalar korundu.")
+            elif state=="uploading":
+                st=c.execute("SELECT status FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
+                if st and st[0]=="private_uploaded":c.execute("UPDATE studio_runs SET status='uploaded',updated_at=now() WHERE id=%s",(rid,))
+                elif st and st[0] in ("failed","unknown"):fail(c,rid,"YouTube yüklemesi başarısız veya belirsiz; Studio'da kontrol edin.")
+
+LABELS={"research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
+def panel(c,token,options):
+    day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
+    ud,um=generation_center.usage(c)
+    cards=[]
+    for rid,title,state,pid,plan,stats,render,pub,error in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error FROM studio_runs s JOIN contents x ON x.id=s.content_id ORDER BY s.created_at DESC LIMIT 20").fetchall():
+        html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>'
+        if stats:
+            html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
+        if pid:
+            done=c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s AND status='completed'",(pid,)).fetchone()[0]
+            html+=f'<p>AI ajanları: {done}/8</p><progress max="8" value="{done}"></progress>'
+        scenes=c.execute("SELECT id,scene_no,status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()
+        if plan:
+            html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
+        if scenes:
+            html+="<p>"+ " · ".join(f"Sahne {n}: {escape(st)} ({cost if cost is not None else '—'} kredi)" for _,n,st,cost,fresh in scenes)+"</p>"
+        def form(action,label,extra=""):
+            return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
+        if state=="quotes" and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
+            total=sum(x[3] for x in scenes)
+            html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
+            if all(x[4] for x in scenes):
+                html+=form("approve","Video üretimini onayla",f'<label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>')
+            else:html+=form("requote","Fiyatları yenile")
+        if state=="montage_review":
+            for gid,n,st,cost,fresh in scenes:
+                if st=="downloaded":html+=f'<video controls preload="none" width="180" src="/studio/clip/{gid}"></video>'
+            html+=form("montage","Montajı başlat",'<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; yerel montaj ve taslak seslendirmeyi onaylıyorum</label>')
+        if state=="preview" and render:
+            html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
+            html+=form("upload","YouTube’a gizli yükle",'<label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim, hakları ve hedef kitle ayarını kontrol ettim; gizli yüklemeyi onaylıyorum</label>')
+        if state=="uploaded" and pub:
+            remote=c.execute("SELECT remote_id FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
+            if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
+        if state in ("quotes","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
+        cards.append(html+"</article>")
+    bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
+    return f"""<h2>Tek tuşlu üretim</h2><p>İçeriği seçin; araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Bütçe ayarları Higgsfield sayfasında.</p>
+<form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{options}</select><button>İçeriği otomatik hazırla</button></form>
+<div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
+
+def register(app,auth,check):
+    def get(c,rid,status):
+        row=c.execute("SELECT content_id,status,plan,render_id FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+        if not row or row[1]!=status:raise HTTPException(409,"İşlem bu aşamada yapılamaz")
+        return row
+    def redirect():return RedirectResponse("/#automation",303)
+    @app.post("/studio/start")
+    def start(content_id:int=Form(...),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if not os.getenv("YOUTUBE_DATA_API_KEY") or not os.getenv("LLM_API_KEY") or os.getenv("WORKER_ENABLED")!="true":raise HTTPException(409,"Araştırma ve Groq bağlantıları gerekli")
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            if not c.execute("SELECT id FROM contents WHERE id=%s AND platform='YouTube' AND channel_id IS NOT NULL FOR UPDATE",(content_id,)).fetchone():raise HTTPException(404,"Kanal atanmış içerik seçin")
+            if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut görev zinciri sürüyor")
+            if c.execute("SELECT 1 FROM generations WHERE content_id=%s AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut sahne işlemi var")
+            if not c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,content_id)).fetchone():raise HTTPException(409,"Bu içerik zaten otomatik üretimde")
+            c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
+        return redirect()
+    @app.post("/studio/{rid}/approve")
+    def approve(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if reviewed!="yes":raise HTTPException(422)
+        with psycopg.connect() as c:
+            paused,day,month=c.execute("SELECT paused,credit_day,credit_month FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()
+            get(c,rid,"quotes")
+            rows=c.execute("SELECT status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
+            if len(rows)!=4 or not all(st=="quoted" and cost is not None and fresh for st,cost,fresh in rows):raise HTTPException(409,"Tüm fiyatlar hazır ve güncel olmalı")
+            total=sum(x[1] for x in rows);ud,um=generation_center.usage(c)
+            if paused or ud+total>day or um+total>month:raise HTTPException(409,"Kuyruk duraklatılmış veya kredi bütçesi yetersiz")
+            c.execute("UPDATE generations SET status='approved',reserved_at=now(),updated_at=now() WHERE studio_run_id=%s",(rid,))
+            c.execute("UPDATE studio_runs SET status='generating',updated_at=now() WHERE id=%s",(rid,))
+        return redirect()
+    @app.post("/studio/{rid}/requote")
+    def requote(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            get(c,rid,"quotes")
+            rows=c.execute("SELECT status,reserved_at FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
+            if len(rows)!=4 or any(st!="quoted" or reserved for st,reserved in rows):raise HTTPException(409)
+            c.execute("UPDATE generations SET status='quote_queued',cost=NULL,updated_at=now() WHERE studio_run_id=%s",(rid,))
+        return redirect()
+    @app.post("/studio/{rid}/montage")
+    def montage(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if reviewed!="yes":raise HTTPException(422)
+        with psycopg.connect() as c:
+            cid,_,plan,_=get(c,rid,"montage_review")
+            rows=c.execute("SELECT id,status FROM generations WHERE studio_run_id=%s ORDER BY scene_no FOR UPDATE",(rid,)).fetchall()
+            if len(rows)!=4 or any(st!="downloaded" for _,st in rows):raise HTTPException(409)
+            clips=["generated/"+gid+".mp4" for gid,st in rows]
+            for path in clips:inside(path,{".mp4"})
+            render=uuid.uuid4().hex
+            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False}
+            if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render,cid,json.dumps(manifest))).fetchone():raise HTTPException(409,"Montaj zaten sırada")
+            c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
+        return redirect()
+    @app.get("/studio/clip/{gid}")
+    def clip(gid:str,expected:str=Depends(auth)):
+        from fastapi.responses import FileResponse
+        if not re.fullmatch(r"[a-f0-9]{32}",gid):raise HTTPException(404)
+        with psycopg.connect() as c:
+            if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
+        return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4")
+    @app.post("/studio/{rid}/upload")
+    def upload(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if reviewed!="yes":raise HTTPException(422)
+        if os.getenv("YOUTUBE_BRIDGE_ENABLED","false").lower()!="true":raise HTTPException(409,"YouTube köprüsü kapalı")
+        with psycopg.connect() as c:
+            cid,_,plan,render=get(c,rid,"preview")
+            ch=c.execute("SELECT ch.external_channel_id,ch.profile->>'audience' FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.id=%s",(cid,)).fetchone()
+            if not ch or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",ch[0] or ""):raise HTTPException(409,"Kanal kimliği eksik")
+            rr=c.execute("SELECT status,sha256 FROM renders WHERE id=%s FOR UPDATE",(render,)).fetchone()
+            if not rr or rr[0] not in ("ready","approved"):raise HTTPException(409)
+            with inside("renders/"+render+"/final.mp4",{".mp4"}).open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+            if digest!=rr[1]:raise HTTPException(409,"Demo değişmiş")
+            pub=uuid.uuid4().hex
+            if not c.execute("INSERT INTO publication_outbox(id,render_id,channel_id,title,description,made_for_kids,synthetic_media,digest) VALUES (%s,%s,%s,%s,%s,%s,true,%s) ON CONFLICT DO NOTHING RETURNING id",(pub,render,ch[0],plan["title"],plan["description"],ch[1]=="made_for_kids",digest)).fetchone():raise HTTPException(409,"Yükleme zaten kayıtlı")
+            c.execute("UPDATE renders SET status='approved' WHERE id=%s",(render,))
+            c.execute("UPDATE studio_runs SET status='uploading',publication_id=%s,updated_at=now() WHERE id=%s",(pub,rid))
+        return redirect()
+    @app.post("/studio/{rid}/reject")
+    def reject(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT status FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            if not row or row[0] not in ("quotes","montage_review","preview"):raise HTTPException(409)
+            c.execute("UPDATE studio_runs SET status='rejected',updated_at=now() WHERE id=%s",(rid,))
+            c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted')",(rid,))
+        return redirect()
