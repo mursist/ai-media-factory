@@ -62,8 +62,8 @@ function filterRuns(){
  const cards=[...document.querySelectorAll('#studio-runs .studio-run')];
  const scoped=cards.filter(c=>!channel||channel.value==='0'||c.dataset.channel===channel.value);
  let visible=0;
- for(const card of cards){const show=scoped.includes(card)&&(filter==='all'||card.dataset.category===filter);card.hidden=!show;if(show)visible++;}
- for(const t of tabs){const cat=t.dataset.runFilter;t.setAttribute('aria-pressed',String(cat===filter));t.querySelector('span').textContent=String(scoped.filter(c=>cat==='all'||c.dataset.category===cat).length);}
+ for(const card of cards){const show=scoped.includes(card)&&((filter==='all'&&card.dataset.category!=='archive')||card.dataset.category===filter);card.hidden=!show;if(show)visible++;}
+ for(const t of tabs){const cat=t.dataset.runFilter;t.setAttribute('aria-pressed',String(cat===filter));t.querySelector('span').textContent=String(scoped.filter(c=>(cat==='all'&&c.dataset.category!=='archive')||c.dataset.category===cat).length);}
  const empty=document.getElementById('studio-empty');if(empty)empty.hidden=visible!==0;
 }
 channel?.addEventListener('change',()=>{try{sessionStorage.setItem('factory-channel',channel.value)}catch(e){}filterRuns()});
