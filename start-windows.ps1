@@ -14,3 +14,5 @@ if ($LASTEXITCODE -ne 0) { throw 'Compose startup failed.' }
 docker compose ps
 Write-Host 'Dashboard: http://localhost:8000'
 Write-Host 'Existing database and pause settings preserved. No publishing or credit spending enabled.'
+
+if (Test-Path '.venv\Scripts\python.exe') { & "$PSScriptRoot\start-host-bridge.ps1" }
