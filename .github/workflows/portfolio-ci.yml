@@ -45,6 +45,10 @@ jobs:
               return urllib.request.urlopen(req,timeout=10).read().decode()
           html=get()
           assert 'class="office"' in html and 'Çaycı' in html
+          assert 'id="studio-channel"' in html and 'name="channel_id"' in html
+          assert 'id="advanced-settings"' in html and '<details id="advanced-settings" class="advanced-settings">' in html
+          for category in ('all','active','approval','finished','attention'):
+              assert 'data-run-filter="'+category+'"' in html
           for page in ('home','automation','office','channels','production','jobs','research','generation','render','publish','calendar','finance'):
               assert 'id="'+page+'"' in html and 'data-page="'+page+'"' in html
           assert html.count('Yerel taslak · henüz bağlanmadı')==4
