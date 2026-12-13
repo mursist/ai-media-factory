@@ -80,6 +80,8 @@ services:
     profiles: ["telegram"]
     build: ./backend
     command: ["python","telegram_bot.py"]
+    volumes:
+      - ./media:/media:ro
     mem_limit: 256m
     cpus: 0.25
     restart: unless-stopped
