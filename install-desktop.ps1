@@ -30,6 +30,7 @@ if (-not (Get-Command higgsfield -ErrorAction SilentlyContinue)) {
     if ($LASTEXITCODE -ne 0) { throw 'Higgsfield CLI installation failed.' }
 }
 & "$PSScriptRoot\setup-windows.ps1"
+& "$PSScriptRoot\start-host-bridge.ps1"
 # The current project owns this named shortcut only. No unrelated desktop files changed.
 $desktop = [Environment]::GetFolderPath('Desktop')
 $shortcut = Join-Path $desktop 'AI Media Factory.url'
