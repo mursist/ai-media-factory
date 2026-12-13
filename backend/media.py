@@ -2,8 +2,8 @@
 import argparse, json, subprocess, tempfile
 from pathlib import Path
 
-def run(args):
-    subprocess.run(args,check=True,stdin=subprocess.DEVNULL,timeout=900)
+def run(args, cwd=None):
+    subprocess.run(args,check=True,stdin=subprocess.DEVNULL,timeout=900,cwd=cwd)
 
 def assemble(clips, output, voice=None, captions=None):
     clips=[Path(p).resolve(strict=True) for p in clips]
@@ -28,11 +28,11 @@ def assemble(clips, output, voice=None, captions=None):
             import shutil
             shutil.copyfile(Path(captions).resolve(strict=True),root/"captions.srt")
             # Fixed generated filename; avoid interpolation of arbitrary paths in filter syntax.
-            args+=["-vf","subtitles="+str(root/"captions.srt"),"-c:v","libx264"]
+            args+=["-vf","subtitles=captions.srt","-c:v","libx264"]
         else:
             args+=["-c:v","copy"]
         staged=root/"final.mp4"
-        run(args+["-movflags","+faststart",str(staged)])
+        run(args+["-movflags","+faststart",str(staged)],cwd=root)
         import shutil
         with output.open("xb") as f, staged.open("rb") as src:
             shutil.copyfileobj(src,f)
