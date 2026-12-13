@@ -5,7 +5,7 @@ from decimal import Decimal
 from fastapi import Depends,Form,HTTPException
 from fastapi.responses import RedirectResponse
 import psycopg
-import planner,generation_center
+import planner,generation_center,local_engine
 from research import research
 from render_center import inside
 
@@ -18,6 +18,7 @@ def migrate(c):
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS studio_run_active ON studio_runs(content_id) WHERE status NOT IN ('failed','rejected','uploaded')")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS studio_run_id TEXT REFERENCES studio_runs(id)")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS scene_no INTEGER")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS engine TEXT NOT NULL DEFAULT 'higgsfield'")
     c.execute("DROP INDEX IF EXISTS generation_active")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS generation_manual_active ON generations(content_id) WHERE studio_run_id IS NULL AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')")
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS generation_scene_unique ON generations(studio_run_id,scene_no) WHERE studio_run_id IS NOT NULL")
@@ -54,7 +55,7 @@ def potential(snapshot):
 def fail(c,rid,message):
     c.execute("UPDATE studio_runs SET status='failed',error=%s,updated_at=now() WHERE id=%s",(message,rid))
     # Stop only submissions that have not started; keep any uncertain reservation.
-    c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','approved')",(rid,))
+    c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','approved','local_planned','local_queued')",(rid,))
 
 def tick(run_task):
     # External requests outside database transaction; interrupted read-only work can be restarted.
@@ -88,9 +89,10 @@ def tick(run_task):
                 context["youtube_research_snapshot"]=json.dumps(snapshot or {},ensure_ascii=False)[:4000]
                 plan=plan_from_text(run_task("DIRECTOR",title,platform,language,context=context,profile=profile))
                 with psycopg.connect() as c:
+                    local=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
                     for n,scene in enumerate(plan["scenes"],1):
-                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration) VALUES (%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"]))
-                    c.execute("UPDATE studio_runs SET status='quotes',plan=%s::jsonb,updated_at=now() WHERE id=%s",(json.dumps(plan,ensure_ascii=False),rid))
+                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],"local" if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None))
+                    c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
         except Exception as exc:
             with psycopg.connect() as c:fail(c,rid,"Araştırma veya üretim planı tamamlanamadı: "+type(exc).__name__)
     with psycopg.connect() as c:
@@ -110,9 +112,9 @@ def tick(run_task):
                 if st and st[0]=="private_uploaded":c.execute("UPDATE studio_runs SET status='uploaded',updated_at=now() WHERE id=%s",(rid,))
                 elif st and st[0] in ("failed","unknown"):fail(c,rid,"YouTube yüklemesi başarısız veya belirsiz; Studio'da kontrol edin.")
 
-LABELS={"research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
+LABELS={"local_review":"Yerel demo onayı","research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
 def flow_steps(state):
-    stages=[("Araştırma",("research_queued","researching")),("AI ajanları",("drafts",)),("Plan ve fiyat",("planning","quotes")),("Video",("generating",)),("Montaj",("montage_review","rendering")),("Demo",("preview",)),("YouTube",("uploading","uploaded"))]
+    stages=[("Araştırma",("research_queued","researching")),("AI ajanları",("drafts",)),("Plan ve fiyat",("planning","quotes","local_review")),("Video",("generating",)),("Montaj",("montage_review","rendering")),("Demo",("preview",)),("YouTube",("uploading","uploaded"))]
     current=next((i for i,(_,states) in enumerate(stages) if state in states),-1)
     return '<div class="flow-steps">'+''.join(f'<div class="flow-step {"done" if (current>=0 and i<current) or state=="uploaded" else "current" if i==current else ""}"><b>{"✓" if (current>=0 and i<current) or state=="uploaded" else str(i+1)}</b>{label}</div>' for i,(label,_) in enumerate(stages))+'</div>'
 
@@ -136,6 +138,13 @@ def panel(c,token,options):
             html+="<p>"+ " · ".join(f"Sahne {n}: {escape(st)} ({cost if cost is not None else '—'} kredi)" for _,n,st,cost,fresh in scenes)+"</p>"
         def form(action,label,extra=""):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
+        if state in ("quotes","local_review") and len(scenes)==4:
+            html+='<p><b>Yerel demo · 0 Higgsfield kredisi:</b> SDXL görselleri ve sinematik kamera hareketleri. Nesne animasyonu değildir; yayın kalitesi ayrıca incelenmeli.</p>'
+            if os.getenv("LOCAL_ENGINE_ENABLED","false")=="true":
+                html+=form("local","Yerel demoyu üret · 0 kredi",'<label><input type="checkbox" name="reviewed" value="yes" required> Yerel önizleme üretimini onaylıyorum</label>')
+            else:
+                html+='<p>Yerel motor henüz kurulu değil.</p>'
+            if state=="local_review":html+=form("paid_quote","Premium fiyatı sorgula")
         if state=="quotes" and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
@@ -151,6 +160,8 @@ def panel(c,token,options):
                 if st=="downloaded":html+=f'<video controls preload="none" width="180" src="/studio/clip/{gid}"></video>'
             html+=form("montage","Montajı başlat",'<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; yerel montaj ve taslak seslendirmeyi onaylıyorum</label>')
         if state=="preview" and render:
+            local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
+            if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
             html+=form("upload","YouTube’a gizli yükle",'<label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim, hakları ve hedef kitle ayarını kontrol ettim; gizli yüklemeyi onaylıyorum</label>')
         if state=="uploaded" and pub:
@@ -158,10 +169,10 @@ def panel(c,token,options):
             if remote and remote[0]:html+=f'<p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
         if state=="failed" and pid and not scenes and not render and not pub:
             html+=form("resume","Başarısız adımdan devam et")
-        if state in ("quotes","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
+        if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
-    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan, potansiyel değerlendirmesi ve dört sahnenin fiyat sorgusu otomatik. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
+    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan ve potansiyel değerlendirmesi otomatik. Yerel demo sıfır Higgsfield kredisiyle; premium üretim ayrı fiyat ve onayla. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
 <form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required><option value="0">Sistem sıradaki fikri seçsin</option>{options}</select><button>İçeriği otomatik hazırla</button></form>
 <div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
 
@@ -261,9 +272,9 @@ def register(app,auth,check):
         check(token,expected)
         with psycopg.connect() as c:
             row=c.execute("SELECT status FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
-            if not row or row[0] not in ("quotes","montage_review","preview"):raise HTTPException(409)
+            if not row or row[0] not in ("quotes","local_review","montage_review","preview"):raise HTTPException(409)
             c.execute("UPDATE studio_runs SET status='rejected',updated_at=now() WHERE id=%s",(rid,))
-            c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted')",(rid,))
+            c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','local_planned')",(rid,))
         return redirect()
 
     @app.post("/studio/{rid}/resume")
@@ -286,4 +297,31 @@ def register(app,auth,check):
                 elif status!="completed":raise HTTPException(409,"Manuel iptal edilen görevler yeniden başlatılmaz")
             c.execute("UPDATE studio_runs SET status='drafts',error=NULL,updated_at=now() WHERE id=%s",(rid,))
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
+        return redirect()
+
+    @app.post("/studio/{rid}/local")
+    def local(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if reviewed!="yes":raise HTTPException(422,"Yerel demo onayı gerekli")
+        if os.getenv("LOCAL_ENGINE_ENABLED","false")!="true" or not local_engine.ready():raise HTTPException(409,"ComfyUI veya SDXL modeli hazır değil")
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            run=c.execute("SELECT status FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            if not run or run[0] not in ("quotes","local_review"):raise HTTPException(409,"Üretim zaten başlamış")
+            rows=c.execute("SELECT status,reserved_at,job_id FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
+            if len(rows)!=4 or any(st not in ("local_planned","quoted","quote_queued") or reserved or job for st,reserved,job in rows):raise HTTPException(409,"Önce mevcut sağlayıcı işlemini kontrol edin")
+            c.execute("UPDATE generations SET engine='local',status='local_queued',cost=0,updated_at=now() WHERE studio_run_id=%s",(rid,))
+            c.execute("UPDATE studio_runs SET status='generating',updated_at=now() WHERE id=%s",(rid,))
+            c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
+        return redirect()
+
+    @app.post("/studio/{rid}/paid_quote")
+    def paid_quote(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            get(c,rid,"local_review")
+            rows=c.execute("SELECT status,reserved_at,job_id FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
+            if len(rows)!=4 or any(st!="local_planned" or reserved or job for st,reserved,job in rows):raise HTTPException(409,"Sahne durumu değişti")
+            c.execute("UPDATE generations SET engine='higgsfield',status='quote_queued',cost=NULL,updated_at=now() WHERE studio_run_id=%s",(rid,))
+            c.execute("UPDATE studio_runs SET status='quotes',updated_at=now() WHERE id=%s",(rid,))
         return redirect()
