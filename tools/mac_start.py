@@ -21,6 +21,13 @@ def main():
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):raise SystemExit("FFmpeg / FFprobe required in PATH")
     env["MEDIA_ROOT"]=str(ROOT/"media")
     env["PYTHONUTF8"]="1"
+    # Homebrew/managed Python may lack the system CA bundle. Preserve explicitly configured trust.
+    if not env.get("SSL_CERT_FILE"):
+        try:
+            import certifi
+            env["SSL_CERT_FILE"]=certifi.where()
+        except ImportError:pass
+
     wan=Path.home()/".local/bin/wan-api"
     if not wan.is_file():raise SystemExit("Install Wan API and complete its smoke test first")
     env["AF_LOCAL_BACKEND"]="mac_wan"
