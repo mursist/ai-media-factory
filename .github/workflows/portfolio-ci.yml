@@ -90,6 +90,46 @@ jobs:
           docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "UPDATE jobs SET status='completed' WHERE pipeline_id IS NOT NULL"
           docker compose exec -T worker python -c 'import planner,psycopg; c=psycopg.connect(); assert planner.schedule(c)==1; c.commit(); assert planner.schedule(c)==0; c.close()'
           docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF (SELECT count(*) FROM renders WHERE status='approved') <> 1 OR (SELECT count(*) FROM auto_draft_runs) <> 1 THEN RAISE EXCEPTION 'Unexpected render or planner'; END IF; END \$\$;"
+      - name: Test generation budget and publication approval with synthetic provider responses
+        run: |
+          python3 - <<'PY'
+          import urllib.request,urllib.parse,base64,json,re,urllib.error,uuid
+          base='http://127.0.0.1:8000'
+          auth='Basic '+base64.b64encode(b'admin:ci-only-admin-password-2026').decode()
+          def req(path,data=None,isjson=False):
+              body=None if data is None else (json.dumps(data).encode() if isjson else urllib.parse.urlencode(data).encode())
+              r=urllib.request.Request(base+path,data=body,headers={'Authorization':auth,'Content-Type':'application/json' if isjson else 'application/x-www-form-urlencoded'})
+              return urllib.request.urlopen(r,timeout=20).read()
+          html=req('/').decode()
+          token=re.search(r'name="token" value="([a-f0-9]+)"',html).group(1)
+          def form(path,**data):return req(path,dict(token=token,**data))
+          def report(**data):return req('/bridge/report',dict(token=token,**data),True)
+          form('/generations',content_id=1,prompt='Synthetic CI test; never sent to a provider',duration=5)
+          j=json.loads(form('/bridge/claim'))['job']
+          assert j['action']=='quoting'
+          rid=j['id']
+          report(id=rid,action='quoting',result='quoted',cost='35')
+          try:form('/generations/'+rid+'/approve',reviewed='yes')
+          except urllib.error.HTTPError as exc:assert exc.code==409
+          else:raise AssertionError('Zero budget allowed approval')
+          form('/generations/budget',day=35,month=70)
+          form('/generations/'+rid+'/approve',reviewed='yes')
+          j=json.loads(form('/bridge/claim'))['job']
+          assert j['action']=='submitting'
+          report(id=rid,action='submitting',result='submitted',job_id=str(uuid.uuid4()))
+          assert json.loads(form('/bridge/claim'))['job'] is None
+          html=req('/').decode()
+          render=re.search(r'/renders/([a-f0-9]{32})/video',html).group(1)
+          form('/publications',render_id=render,channel_id='UC'+'A'*22,title='Synthetic private upload',description='CI only',kids='yes',synthetic='yes',reviewed='yes')
+          j=json.loads(form('/publication-bridge/claim'))['job']
+          assert j['render_id']==render and j['made_for_kids'] is True
+          req('/publication-bridge/report',dict(token=token,id=j['id'],status='private_uploaded',remote_id='abcdefghijk'),True)
+          m=json.loads(form('/metrics-bridge/claim'))['job']
+          req('/metrics-bridge/report',dict(token=token,id=m['id'],metrics={'privacy':'public','views':100,'likes':4}),True)
+          assert json.loads(form('/metrics-bridge/claim'))['job'] is None
+          print('Budget, no replay, private publication and metrics checks passed')
+          PY
+          docker compose exec -T db psql -U media -d media -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF (SELECT count(*) FROM generations WHERE status='submitted' AND cost=35) <> 1 OR (SELECT count(*) FROM publication_outbox WHERE status='private_uploaded' AND performance->>'views'='100') <> 1 THEN RAISE EXCEPTION 'Unexpected generation or publication'; END IF; END \$\$;"
       - name: Collect safe test logs
         if: failure()
         run: docker compose logs --no-color --tail=100
