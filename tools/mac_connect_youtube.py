@@ -12,6 +12,7 @@ from host_bridge import config,ROOT
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--client",required=True)
+    p.add_argument("--channel",help="Connect only this exact channel name; omit for all four")
     a=p.parse_args()
     if sys.platform!="darwin":raise SystemExit("macOS only")
     client=Path(a.client).expanduser().resolve(strict=True)
@@ -25,6 +26,9 @@ def main():
     with psycopg.connect(**args) as c:
         rows=c.execute("SELECT id,name,external_channel_id FROM channels WHERE platform='YouTube' ORDER BY name").fetchall()
     if len(rows)!=4:raise SystemExit("Expected exactly four YouTube channels")
+    if a.channel:
+        rows=[row for row in rows if row[1].casefold()==a.channel.casefold()]
+        if len(rows)!=1:raise SystemExit("Unknown channel name")
     folder=ROOT/"secrets"/"youtube";folder.mkdir(parents=True,exist_ok=True)
     for pk,name,old_id in rows:
         print("Select this channel in the Google browser window:",name)
@@ -50,5 +54,5 @@ def main():
         with os.fdopen(fd,"w",encoding="utf-8") as f:f.write("\n".join(lines)+"\n")
         os.replace(tmp,env)
     finally:Path(tmp).unlink(missing_ok=True)
-    print("Four channels verified. Private upload bridge enabled; no video uploaded.")
+    print(f"{len(rows)} channel(s) verified. Private upload bridge enabled; no video uploaded.")
 if __name__=="__main__":main()
