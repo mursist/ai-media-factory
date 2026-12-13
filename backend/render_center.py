@@ -36,13 +36,14 @@ def panel(conn,token,options):
             action+=f'<form method="post" action="/renders/{rid}/approve"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="reviewed" value="yes" required> Videoyu izledim ve kontrol ettim</label><button>Yerel videoyu onayla</button></form>'
         cards.append(f"<article><b>{escape(title)}</b><p>{escape(status)} · {escape(error or '')}</p>{action}</article>")
     return f"""<h2>Video üretim merkezi</h2><p>media klasöründeki izinli kliplerden montaj. Yollar media klasörüne göre yazılır. Ücretli video üretimi ve yayın tetiklenmez.</p>
-<form method="post" action="/renders"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{options}</select><textarea name="clips" rows="3" required placeholder="clip1.mp4&#10;clip2.mp4"></textarea><textarea name="narration" rows="3" maxlength="12000" placeholder="İsteğe bağlı anlatım metni"></textarea><label><input type="checkbox" name="transcribe" value="yes"> Groq ile altyazı (ses gönderilir)</label><label><input type="checkbox" name="reviewed" value="yes" required> Kaynakların haklarını ve uygunluğunu kontrol ettim</label><button>Montaj kuyruğuna ekle</button></form><div class="grid">{''.join(cards)}</div>"""
+<form method="post" action="/renders"><input type="hidden" name="token" value="{token}"><select name="content_id" required>{options}</select><textarea name="clips" rows="3" required placeholder="clip1.mp4&#10;clip2.mp4"></textarea><textarea name="narration" rows="3" maxlength="12000" placeholder="İsteğe bağlı anlatım metni"></textarea><label>Ses <select name="voice"><option value="local">Ücretsiz yerel taslak</option><option value="hannah">Groq Hannah (ücret/kota)</option><option value="troy">Groq Troy (ücret/kota)</option></select></label><label><input type="checkbox" name="transcribe" value="yes"> Groq ile altyazı (ses gönderilir)</label><label><input type="checkbox" name="reviewed" value="yes" required> Kaynakların haklarını ve uygunluğunu kontrol ettim</label><button>Montaj kuyruğuna ekle</button></form><div class="grid">{''.join(cards)}</div>"""
 
 def register(app,auth,check):
     @app.post("/renders")
-    def queue(content_id:int=Form(...),clips:str=Form(...),narration:str=Form(""),transcribe:str=Form(""),reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def queue(content_id:int=Form(...),clips:str=Form(...),narration:str=Form(""),transcribe:str=Form(""),voice:str=Form("local"),reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes" or len(narration)>12000 or len(clips)>7500: raise HTTPException(422,"Source review or input invalid")
+        if voice not in ("local","hannah","troy") or (voice!="local" and not 1<=len(narration.strip())<=200):raise HTTPException(422,"Neural voice requires 1–200 English characters")
         paths=[x.strip() for x in clips.splitlines() if x.strip()]
         try:
             if not 1<=len(paths)<=30: raise ValueError()
@@ -53,7 +54,8 @@ def register(app,auth,check):
             row=conn.execute("SELECT c.id,coalesce(ch.language,'English') FROM contents c LEFT JOIN channels ch ON c.channel_id=ch.id WHERE c.id=%s FOR UPDATE OF c",(content_id,)).fetchone()
             if not row: raise HTTPException(404,"Content not found")
             lang="tr" if row[1].lower() in ("turkish","türkçe","tr") else "en"
-            manifest={"clips":paths,"narration":narration,"transcribe":transcribe=="yes","language":lang}
+            if voice!="local" and lang!="en":raise HTTPException(422,"Neural voice is English only")
+            manifest={"voice":voice,"clips":paths,"narration":narration,"transcribe":transcribe=="yes","language":lang}
             if not conn.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,content_id,json.dumps(manifest))).fetchone():
                 raise HTTPException(409,"An active render already exists")
         return RedirectResponse("/",303)
@@ -102,7 +104,11 @@ def tick():
         if m["narration"].strip():
             text=root/"narration.txt";text.write_text(m["narration"],encoding="utf-8")
             voice=root/"voice.wav"
-            subprocess.run([sys.executable,"/app/voice.py",str(text),str(voice),"--language","tr" if m["language"]=="tr" else "en-us"],check=True,timeout=120)
+            if m.get("voice","local")!="local":
+                from neural_voice import synthesize
+                synthesize(m["narration"],voice,m["voice"])
+            else:
+                subprocess.run([sys.executable,"/app/voice.py",str(text),str(voice),"--language","tr" if m["language"]=="tr" else "en-us"],check=True,timeout=120)
             if m["transcribe"]:
                 from captions import transcribe
                 captions=root/"captions.srt";transcribe(voice,captions,m["language"])
