@@ -16,7 +16,7 @@ def migrate(c):
       narration TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'quote_queued',
       cost NUMERIC(12,3), reserved_at TIMESTAMPTZ, job_id TEXT, error TEXT,
       created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
-    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS generation_active ON generations(content_id) WHERE status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')")
+    # Native studio migration replaces the legacy index with per-run scene uniqueness.
 
 def money(value):
     try:
@@ -34,7 +34,7 @@ def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     used_day,used_month=usage(c)
     cards=[]
-    for rid,title,status,cost,err,prompt in c.execute("SELECT g.id,c.title,g.status,g.cost,g.error,g.prompt FROM generations g JOIN contents c ON c.id=g.content_id ORDER BY g.created_at DESC LIMIT 30").fetchall():
+    for rid,title,status,cost,err,prompt in c.execute("SELECT g.id,c.title,g.status,g.cost,g.error,g.prompt FROM generations g JOIN contents c ON c.id=g.content_id WHERE g.studio_run_id IS NULL ORDER BY g.created_at DESC LIMIT 30").fetchall():
         action=""
         if status=="quoted":
             action=f'<form method="post" action="/generations/{rid}/approve"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu promptu ve {cost} kredi fiyatını onaylıyorum</label><button>Ücretli üretimi onayla</button></form>'
@@ -66,7 +66,7 @@ def register(app,auth,check):
         if reviewed!="yes":raise HTTPException(422)
         with psycopg.connect() as c:
             paused,d,m=c.execute("SELECT paused,credit_day,credit_month FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()
-            row=c.execute("SELECT cost,status,updated_at>now()-interval '30 minutes' FROM generations WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            row=c.execute("SELECT cost,status,updated_at>now()-interval '30 minutes' FROM generations WHERE id=%s AND studio_run_id IS NULL FOR UPDATE",(rid,)).fetchone()
             if not row or row[1]!="quoted" or not row[2]:raise HTTPException(409,"Quote unavailable or expired; cancel and request again")
             ud,um=usage(c)
             if paused or row[0]+ud>d or row[0]+um>m:raise HTTPException(409,"Queue paused or budget exceeded")
@@ -76,7 +76,7 @@ def register(app,auth,check):
     def cancel(rid:str,token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         with psycopg.connect() as c:
-            if not c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE id=%s AND status IN ('quote_queued','quoted','approved')",(rid,)).rowcount:raise HTTPException(409,"Already started")
+            if not c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL,updated_at=now() WHERE id=%s AND studio_run_id IS NULL AND status IN ('quote_queued','quoted','approved')",(rid,)).rowcount:raise HTTPException(409,"Already started")
         return RedirectResponse("/",303)
     @app.post("/bridge/claim")
     def claim(token:str=Form(...),expected:str=Depends(auth)):
@@ -87,8 +87,8 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='quote_queued',updated_at=now() WHERE status='quoting' AND updated_at<now()-interval '5 minutes'")
             c.execute("UPDATE generations SET status='submitted',updated_at=now() WHERE status='polling' AND updated_at<now()-interval '5 minutes'")
             row=c.execute("""SELECT id,prompt,duration,status,cost,job_id FROM generations
-              WHERE status='quote_queued' OR (status='submitted' AND updated_at<now()-interval '20 seconds')
-              OR (status='approved' AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
+              WHERE (status='quote_queued' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='quotes'))) OR (status='submitted' AND updated_at<now()-interval '20 seconds')
+              OR (status='approved' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='generating')) AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=generations.studio_run_id AND bad.status IN ('failed','unknown','cancelled')) AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
               ORDER BY CASE status WHEN 'submitted' THEN 0 WHEN 'quote_queued' THEN 1 ELSE 2 END,updated_at FOR UPDATE SKIP LOCKED LIMIT 1""",(paused,)).fetchone()
             if not row:return {"job":None}
             rid,prompt,duration,state,cost,jid=row
@@ -103,7 +103,7 @@ def register(app,auth,check):
         check(str(data.get("token","")),expected)
         rid=data.get("id");action=data.get("action");result=data.get("result")
         with psycopg.connect() as c:
-            row=c.execute("SELECT status,content_id,narration FROM generations WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            row=c.execute("SELECT status,content_id,narration,studio_run_id FROM generations WHERE id=%s FOR UPDATE",(rid,)).fetchone()
             if not row or row[0]!=action:raise HTTPException(409,"Job state mismatch")
             if action=="quoting" and result=="quoted":
                 cost=money(data.get("cost"))
@@ -117,6 +117,9 @@ def register(app,auth,check):
                 path="generated/"+rid+".mp4"
                 try:inside(path,{".mp4"})
                 except (ValueError,OSError):raise HTTPException(422,"Media not available")
+                if row[3]:
+                    c.execute("UPDATE generations SET status=\'downloaded\',updated_at=now() WHERE id=%s",(rid,))
+                    return {"ok":True}
                 manifest={"clips":[path],"narration":row[2],"transcribe":False,"language":"en"}
                 render_id=uuid.uuid4().hex
                 if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render_id,row[1],json.dumps(manifest))).fetchone():
