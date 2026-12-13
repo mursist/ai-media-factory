@@ -17,6 +17,8 @@ def migrate(c):
       cost NUMERIC(12,3), reserved_at TIMESTAMPTZ, job_id TEXT, error TEXT,
       created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS provider_model TEXT NOT NULL DEFAULT 'seedance_2_5'")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS production_started_at TIMESTAMPTZ")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS production_finished_at TIMESTAMPTZ")
     # Native studio migration replaces the legacy index with per-run scene uniqueness.
 
 def money(value):
@@ -97,7 +99,7 @@ def register(app,auth,check):
                 ud,um=usage(c)
                 if ud>d or um>m:return {"job":None}
             new={"quote_queued":"quoting","approved":"submitting","submitted":"polling"}[state]
-            c.execute("UPDATE generations SET status=%s,updated_at=now() WHERE id=%s",(new,rid))
+            c.execute("UPDATE generations SET status=%s,production_started_at=CASE WHEN %s=\'submitting\' THEN coalesce(production_started_at,now()) ELSE production_started_at END,updated_at=now() WHERE id=%s",(new,new,rid))
         return {"job":{"id":rid,"prompt":prompt,"duration":duration,"action":new,"cost":str(cost) if cost is not None else None,"job_id":jid,"model":model}}
     @app.post("/bridge/report")
     def report(data:dict=Body(...),expected:str=Depends(auth)):
@@ -119,18 +121,18 @@ def register(app,auth,check):
                 try:inside(path,{".mp4"})
                 except (ValueError,OSError):raise HTTPException(422,"Media not available")
                 if row[3]:
-                    c.execute("UPDATE generations SET status=\'downloaded\',updated_at=now() WHERE id=%s",(rid,))
+                    c.execute("UPDATE generations SET status=\'downloaded\',production_finished_at=now(),updated_at=now() WHERE id=%s",(rid,))
                     return {"ok":True}
                 manifest={"clips":[path],"narration":row[2],"transcribe":False,"language":"en"}
                 render_id=uuid.uuid4().hex
                 if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render_id,row[1],json.dumps(manifest))).fetchone():
-                    c.execute("UPDATE generations SET status='downloaded',error='Existing render active; clip available in media/generated',updated_at=now() WHERE id=%s",(rid,))
-                else:c.execute("UPDATE generations SET status='downloaded',updated_at=now() WHERE id=%s",(rid,))
+                    c.execute("UPDATE generations SET status='downloaded',production_finished_at=now(),error='Existing render active; clip available in media/generated',updated_at=now() WHERE id=%s",(rid,))
+                else:c.execute("UPDATE generations SET status='downloaded',production_finished_at=now(),updated_at=now() WHERE id=%s",(rid,))
             elif action=="polling" and result=="pending":
                 c.execute("UPDATE generations SET status='submitted',updated_at=now() WHERE id=%s",(rid,))
             elif result in ("failed","unknown","price_changed"):
                 # Never release an uncertain reservation automatically.
                 state="unknown" if action=="submitting" and result!="price_changed" else "failed"
-                c.execute("UPDATE generations SET status=%s,error=%s,updated_at=now() WHERE id=%s",(state,str(result),rid))
+                c.execute("UPDATE generations SET status=%s,error=%s,production_finished_at=CASE WHEN production_started_at IS NOT NULL THEN now() ELSE production_finished_at END,updated_at=now() WHERE id=%s",(state,str(result),rid))
             else:raise HTTPException(422,"Invalid report")
         return {"ok":True}
