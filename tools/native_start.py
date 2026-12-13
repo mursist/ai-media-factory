@@ -26,7 +26,11 @@ if local_ready:
     spec["local"] = ([sys.executable,"local_engine.py"],backend)
 def start(name):
     args,cwd=spec[name]
-    children[name]=subprocess.Popen(args,cwd=cwd,env=env,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+    child_env=os.environ.copy() if name=="comfy" else env
+    if name=="comfy":
+        for key in ("LLM_API_KEY","GROQ_API_KEY","YOUTUBE_DATA_API_KEY","PGPASSWORD","ADMIN_PASSWORD","TELEGRAM_BOT_TOKEN","INSTAGRAM_ACCESS_TOKEN","TIKTOK_ACCESS_TOKEN","AF_SETUP_GROQ_KEY"):
+            child_env.pop(key,None)
+    children[name]=subprocess.Popen(args,cwd=cwd,env=child_env,creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 def healthy():
     try:
         with urllib.request.urlopen("http://127.0.0.1:8000/health",timeout=3) as r:return r.status==200
@@ -45,6 +49,7 @@ try:
         print("Local SDXL engine starting on loopback port 8188.")
     os.startfile("http://127.0.0.1:8000")
     print("Factory running. Keep this window open. Ctrl+C stops the supervisor and its workers.")
+    comfy_reported=False
     while True:
         time.sleep(10)
         if children["app"].poll() is not None:raise RuntimeError("App stopped; check console and restart")
@@ -52,7 +57,9 @@ try:
             if children[name].poll() is not None:start(name)
         if local_ready and children["local"].poll() is not None:start("local")
         if local_ready and children["comfy"].poll() is not None:
-            print("ComfyUI stopped; check its console output and restart the supervisor.");break
+            if not comfy_reported:
+                print("ComfyUI stopped; dashboard remains running. Check GPU/model logs before restarting.",flush=True)
+                comfy_reported=True
 except KeyboardInterrupt:pass
 finally:
     for p in reversed(list(children.values())):
