@@ -1,5 +1,5 @@
 """Offline draft narration using eSpeak NG, no cloned voices."""
-import argparse,subprocess
+import argparse,subprocess,os
 from pathlib import Path
 def main():
     p=argparse.ArgumentParser()
@@ -11,5 +11,8 @@ def main():
     if not 1<=len(text)<=12000: raise ValueError("Narration size invalid")
     output=Path(a.output)
     if output.exists(): raise FileExistsError(output)
+    if os.name=="nt":
+        subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command","& { param($inputFile,$outputFile,$culture) Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet,[System.Speech.Synthesis.VoiceAge]::NotSet,0,[Globalization.CultureInfo]::GetCultureInfo($culture)); $s.SetOutputToWaveFile($outputFile); $s.Speak([IO.File]::ReadAllText($inputFile)) } finally { $s.Dispose() } }",str(Path(a.text_file).resolve()),str(output.resolve()),"tr-TR" if a.language=="tr" else "en-US"],check=True,timeout=120)
+        return
     subprocess.run(["espeak-ng","-v",a.language,"-s","150","-w",str(output),"--stdin"],input=text.encode("utf-8"),check=True,timeout=90)
 if __name__=="__main__": main()
