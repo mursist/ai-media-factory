@@ -13,3 +13,5 @@ secrets/
 client_secrets*.json
 *.journal.json
 .venv/
+
+bridge.lock
