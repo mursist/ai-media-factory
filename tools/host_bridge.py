@@ -189,6 +189,21 @@ def refresh_metrics(j):
     metrics={"privacy":v["status"]["privacyStatus"]}
     for source,target in (("viewCount","views"),("likeCount","likes"),("commentCount","comments")):
         if source in stats:metrics[target]=int(stats[source])
+    # Read only owner-authorized per-video Analytics, without guessing absent data.
+    if metrics["privacy"]=="public":
+        try:
+            from datetime import date,timedelta
+            end=date.today()-timedelta(days=2)
+            start=end-timedelta(days=27)
+            names=("estimatedMinutesWatched","averageViewDuration","averageViewPercentage","subscribersGained","subscribersLost")
+            analytics=build("youtubeAnalytics","v2",credentials=c,cache_discovery=False)
+            report=analytics.reports().query(ids="channel==MINE",startDate=str(start),endDate=str(end),metrics=",".join(names),filters="video=="+j["remote_id"]).execute()
+            rows=report.get("rows",[])
+            cols=[v["name"] for v in report.get("columnHeaders",[])]
+            if len(rows)==1 and len(cols)==len(rows[0]):
+                values={k:v for k,v in zip(cols,rows[0]) if k in names and type(v) in (int,float)}
+                if values:metrics["analytics"]={"start":str(start),"end":str(end),"values":values}
+        except Exception as exc:print("YouTube Analytics:",type(exc).__name__,flush=True)
     call("/metrics-bridge/report",{"id":j["id"],"metrics":metrics})
 
 def main():
