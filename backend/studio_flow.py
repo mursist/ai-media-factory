@@ -207,7 +207,9 @@ def panel(c,token,options):
         if state=="montage_review":
             for gid,n,st,cost,fresh in scenes:
                 if st=="downloaded":html+=f'<video controls preload="none" width="180" src="/studio/clip/{gid}"></video>'
-            html+=form("montage","Montajı başlat",'<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; yerel montaj ve taslak seslendirmeyi onaylıyorum</label>')
+            extra='<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; montajı onaylıyorum</label>'
+            if os.getenv("OPENAI_EDIT_API_KEY"):extra+='<label><input type="checkbox" name="ai_edit" value="yes"> AI kare analizi ve akıllı kesme (OpenAI API ayrıca ücretlenebilir)</label>'
+            html+=form("montage","Montajı başlat",extra)
         if state=="preview" and render:
             local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
             if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
@@ -288,7 +290,7 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='quote_queued',cost=NULL,updated_at=now() WHERE studio_run_id=%s",(rid,))
         return redirect()
     @app.post("/studio/{rid}/montage")
-    def montage(rid:str,reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def montage(rid:str,reviewed:str=Form(""),ai_edit:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes":raise HTTPException(422)
         with psycopg.connect() as c:
@@ -298,7 +300,8 @@ def register(app,auth,check):
             clips=["generated/"+gid+".mp4" for gid,st in rows]
             for path in clips:inside(path,{".mp4"})
             render=uuid.uuid4().hex
-            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True}
+            if ai_edit=="yes" and not os.getenv("OPENAI_EDIT_API_KEY"):raise HTTPException(409,"AI montaj API bağlantısı eksik")
+            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True,"ai_edit":ai_edit=="yes"}
             if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render,cid,json.dumps(manifest))).fetchone():raise HTTPException(409,"Montaj zaten sırada")
             c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
         return redirect()
