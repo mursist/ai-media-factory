@@ -24,7 +24,8 @@ class WorkerTests(unittest.TestCase):
         self.assertLess(calls[1]["max_completion_tokens"],calls[0]["max_completion_tokens"])
         self.assertEqual(calls[0]["reasoning_effort"],"low")
     def test_roles(self):
-        self.assertEqual(len(worker.TASKS),8)
+        self.assertEqual(set(worker.TASKS)-{'IDEA'},set(worker.planner.ORDER))
+        self.assertIn('IDEA',worker.TASKS)
 
 if __name__=="__main__":
     unittest.main()
