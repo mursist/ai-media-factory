@@ -249,6 +249,23 @@ def panel(c,token,options):
             extra='<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; montajı onaylıyorum</label>'
             if os.getenv("OPENAI_EDIT_API_KEY"):extra+='<label><input type="checkbox" name="ai_edit" value="yes"> AI kare analizi ve akıllı kesme (OpenAI API ayrıca ücretlenebilir)</label>'
             html+=form("montage","Montajı başlat",extra)
+        if render and state in ("preview","uploaded","failed","rejected"):
+            report=c.execute("SELECT quality_report FROM renders WHERE id=%s",(render,)).fetchone()
+            quality=report[0] if report else None
+            if quality:
+                problems=quality.get("errors",[])
+                warnings=quality.get("warnings",[])
+                html+=f'<div class="quality-review"><b>Teknik kalite kontrolü · {"Yükleme engelli" if problems else "Teknik kontroller tamamlandı"}</b><p>{quality["width"]} × {quality["height"]} · {quality["duration"]} sn · Ses: {"var" if quality["audio"] else "yok"}</p>'
+                for v in problems+warnings:html+=f'<p class="flow-error">{escape(str(v))}</p>'
+                edit=quality.get("ai_edit")
+                if edit:
+                    html+=f'<p><b>AI görüntü analizi:</b> {escape(str(edit.get("summary","")))}</p>'
+                    for item in edit.get("scenes",[]):html+=f'<p>Sahne {item["scene"]}: {escape(str(item.get("note","")))}</p>'
+                else:html+='<p>AI kare analizi yapılmadı.</p>'
+                html+=f'<p>{escape(quality["scope"])}</p><a href="/renders/{render}/quality">Teknik rapor</a></div>'
+            elif state=="preview":html+='<p>Eski montaj: otomatik teknik rapor yok. Yeniden montaj yaparak rapor oluşturabilirsiniz.</p>'
+            if state in ("preview","uploaded"):
+                html+=f'<p><a href="/renders/{render}/cover">Kapak görseli</a> · <a href="/studio/{rid}/export">Sosyal medya paketi (MP4 + açıklama)</a></p>'
         if state=="preview" and render:
             local_count=c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND engine='local'",(rid,)).fetchone()[0]
             if local_count:html+='<p><b>Yerel demo:</b> Hareketli görsellerden oluşur. Gerçek video animasyonu değildir. Yayınlamadan önce sahne kalitesini ve özgünlüğünü kontrol edin.</p>'
@@ -261,6 +278,7 @@ def panel(c,token,options):
             if plan:
                 html+=f'<div class="quality-review"><b>7 · YouTube yayın paketi</b><p>Kanal: {escape(channel_name)} · {"Çocuklara özel" if audience=="made_for_kids" else "Genel izleyici" if audience=="general" else "Hedef kitle doğrulanmalı"} · Gizli (Private) · AI içerik beyanı: Evet</p><p><b>Başlık:</b> {escape(plan["title"])}</p><details><summary>Video açıklaması</summary><p>{escape(plan["description"])}</p></details></div>'
             if (os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" or not connected) and (mac_motion or cloud_mode()):html+='<p>YouTube bağlantısı bekleniyor. Önce bu kanalı OAuth ile yetkilendirin. Demo dosyası korunur.</p>'
+            elif quality and quality.get("errors"):html+='<p>Teknik sorunlar giderilmeden yükleme yapılamaz.</p>'
             else:html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
         archived_video=False
         if render and state in ("rejected","failed"):
@@ -277,6 +295,7 @@ def panel(c,token,options):
                 html+=f'<p><b>{"YouTube’da herkese açık" if privacy=="public" else "YouTube’da liste dışı" if privacy=="unlisted" else "Gizli yükleme tamamlandı"}</b> · {escape(channel_name)}</p><p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
                 if metrics:html+=f'<p>İzlenme: {escape(str(metrics.get("views","—")))} · Beğeni: {escape(str(metrics.get("likes","—")))} · Yorum: {escape(str(metrics.get("comments","—")))}</p><small>Son ölçüm: {escape(str(metrics.get("retrieved_at","")))}</small>'
                 html+=form("refresh_metrics","Yayın durumunu ve istatistikleri yenile")
+        if state=="preview" and render:html+=form("remontage","Sahneleri yeniden montajla",'<small>Yeni video üretimi yapılmaz; mevcut sahneler korunur.</small>')
         if state=="failed" and not archived and not scenes and not render and not pub:
             html+=form("resume","Başarısız adımdan devam et" if pid else "Araştırmayı yeniden dene")
         if state=="failed":
@@ -386,7 +405,7 @@ def register(app,auth,check):
             for path in clips:inside(path,{".mp4"})
             render=uuid.uuid4().hex
             if ai_edit=="yes" and not os.getenv("OPENAI_EDIT_API_KEY"):raise HTTPException(409,"AI montaj API bağlantısı eksik")
-            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True,"ai_edit":ai_edit=="yes"}
+            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True,"ai_edit":ai_edit=="yes","studio":True}
             if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render,cid,json.dumps(manifest))).fetchone():raise HTTPException(409,"Montaj zaten sırada")
             c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
         return redirect()
@@ -397,6 +416,46 @@ def register(app,auth,check):
         with psycopg.connect() as c:
             if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
         return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4",filename=gid+".mp4" if download else None)
+    @app.post("/studio/{rid}/remontage")
+    def remontage(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            get(c,rid,"preview")
+            if not c.execute("SELECT 1 FROM studio_runs WHERE id=%s AND publication_id IS NULL",(rid,)).fetchone():raise HTTPException(409,"Yükleme kaydı var")
+            if c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND status='downloaded'",(rid,)).fetchone()[0]!=4:raise HTTPException(409,"Dört sahne hazır değil")
+            c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
+        return redirect()
+
+    @app.get("/studio/{rid}/export")
+    def export(rid:str,expected:str=Depends(auth)):
+        import tempfile,zipfile
+        from pathlib import Path
+        from starlette.background import BackgroundTask
+        from fastapi.responses import FileResponse
+        if not re.fullmatch(r"[a-f0-9]{32}",rid):raise HTTPException(404)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT s.render_id,s.plan,ch.name,ch.profile->>'audience',r.sha256 FROM studio_runs s JOIN contents x ON x.id=s.content_id JOIN channels ch ON ch.id=x.channel_id JOIN renders r ON r.id=s.render_id WHERE s.id=%s AND s.status IN ('preview','uploaded') AND r.status IN ('ready','approved')",(rid,)).fetchone()
+        if not row or not row[1]:raise HTTPException(404)
+        render,plan,channel,audience,digest=row
+        video=inside("renders/"+render+"/final.mp4",{".mp4"})
+        if video.stat().st_size>200*1024*1024:raise HTTPException(413,"Paket boyutu çok büyük")
+        with video.open("rb") as f:
+            if hashlib.file_digest(f,"sha256").hexdigest()!=digest:raise HTTPException(409,"Video değişmiş")
+        manifest={"title":plan["title"],"description":plan["description"],"channel":channel,"made_for_kids":audience=="made_for_kids","synthetic_media":True,"platforms":["YouTube Shorts","Instagram Reels","TikTok"],"review_required":True,"note":"Manual platform-specific review and publication required. No platform upload is performed."}
+        import os as _os
+        fd,name=tempfile.mkstemp(suffix=".zip");_os.close(fd)
+        try:
+            with zipfile.ZipFile(name,"w",compression=zipfile.ZIP_STORED) as z:
+                z.write(video,"video.mp4")
+                try:z.write(inside("renders/"+render+"/cover.jpg",{".jpg"}),"cover.jpg")
+                except (OSError,ValueError):pass
+                z.writestr("publication.json",json.dumps(manifest,ensure_ascii=False,indent=2))
+                z.writestr("caption.txt",plan["title"]+"\n\n"+plan["description"])
+        except Exception:
+            Path(name).unlink(missing_ok=True)
+            raise
+        return FileResponse(name,media_type="application/zip",filename="social-video-"+rid+".zip",background=BackgroundTask(Path(name).unlink,missing_ok=True))
+
     @app.post("/studio/{rid}/upload")
     def upload(rid:str,reviewed:str=Form(""),hook_ok:str=Form(""),visual_ok:str=Form(""),audio_ok:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
@@ -410,8 +469,9 @@ def register(app,auth,check):
                 from pathlib import Path
                 token_dir=os.getenv("YOUTUBE_TOKEN_DIR","")
                 if not token_dir or not (Path(token_dir)/(ch[0]+".json")).is_file():raise HTTPException(409,"Bu kanalın OAuth bağlantısı eksik")
-            rr=c.execute("SELECT status,sha256 FROM renders WHERE id=%s FOR UPDATE",(render,)).fetchone()
+            rr=c.execute("SELECT status,sha256,quality_report FROM renders WHERE id=%s FOR UPDATE",(render,)).fetchone()
             if not rr or rr[0] not in ("ready","approved"):raise HTTPException(409)
+            if rr[2] and rr[2].get("errors"):raise HTTPException(409,"Teknik kalite kontrolü başarısız")
             with inside("renders/"+render+"/final.mp4",{".mp4"}).open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
             if digest!=rr[1]:raise HTTPException(409,"Demo değişmiş")
             pub=uuid.uuid4().hex
