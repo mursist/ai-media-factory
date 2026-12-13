@@ -1,0 +1,55 @@
+"""Authenticated publication outbox. Only private YouTube uploads; no public publishing."""
+import json,uuid,re,hashlib
+from html import escape
+from fastapi import Form,Depends,Body,HTTPException
+from fastapi.responses import RedirectResponse
+import psycopg
+from render_center import inside
+
+def migrate(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS publication_outbox (
+      id TEXT PRIMARY KEY, render_id TEXT NOT NULL REFERENCES renders(id),
+      channel_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+      made_for_kids BOOLEAN NOT NULL, synthetic_media BOOLEAN NOT NULL,
+      digest TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+      remote_id TEXT, updated_at TIMESTAMPTZ DEFAULT now(), UNIQUE(render_id,channel_id))""")
+
+def panel(c,token):
+    rows=c.execute("SELECT r.id,c.title,coalesce(ch.profile->>'audience','') FROM renders r JOIN contents c ON c.id=r.content_id LEFT JOIN channels ch ON ch.id=c.channel_id WHERE r.status='approved' AND c.platform='YouTube' ORDER BY r.created_at DESC LIMIT 50").fetchall()
+    opts="".join(f'<option value="{rid}">{escape(title)} · {escape(audience)}</option>' for rid,title,audience in rows)
+    cards="".join(f"<article><b>{escape(t)}</b><p>{escape(st)} · {escape(remote or '')}</p></article>" for t,st,remote in c.execute("SELECT title,status,remote_id FROM publication_outbox ORDER BY updated_at DESC LIMIT 20").fetchall())
+    return f"""<h2>YouTube yayın merkezi</h2><p>Onaylı yerel video, doğrulanmış UC kanal kimliği ve OAuth gerektirir. Sadece gizli yükleme; yayın için YouTube Studio kullanılır.</p><form method="post" action="/publications"><input type="hidden" name="token" value="{token}"><select name="render_id" required>{opts}</select><input name="channel_id" required placeholder="UC... kanal kimliği"><input name="title" maxlength="100" required placeholder="Video başlığı"><textarea name="description" maxlength="5000" placeholder="Açıklama"></textarea><label>Çocuklara özel <select name="kids" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label>Sentetik medya beyanı <select name="synthetic" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label><input type="checkbox" name="reviewed" value="yes" required> Bu hesaba gizli yüklemeyi onaylıyorum</label><button>Gizli yükleme kuyruğu</button></form><div class="grid">{cards}</div>"""
+
+def register(app,auth,check):
+    @app.post("/publications")
+    def queue(render_id:str=Form(...),channel_id:str=Form(...),title:str=Form(...),description:str=Form(""),kids:str=Form(...),synthetic:str=Form(...),reviewed:str=Form(...),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        if reviewed!="yes" or kids not in ("yes","no") or synthetic not in ("yes","no") or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",channel_id) or not 1<=len(title.strip())<=100 or len(description)>5000:raise HTTPException(422,"Invalid publication")
+        with psycopg.connect() as c:
+            row=c.execute("SELECT r.sha256,coalesce(ch.profile->>'audience',''),r.status FROM renders r JOIN contents x ON x.id=r.content_id LEFT JOIN channels ch ON ch.id=x.channel_id WHERE r.id=%s AND x.platform='YouTube' FOR UPDATE OF r",(render_id,)).fetchone()
+            if not row or row[2]!="approved" or not row[0]:raise HTTPException(409,"Render approval required")
+            if row[1]=="made_for_kids" and kids!="yes":raise HTTPException(422,"Kids channel requires made-for-kids flag")
+            p=inside("renders/"+render_id+"/final.mp4",{".mp4"})
+            with p.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+            if digest!=row[0]:raise HTTPException(409,"Approved video changed")
+            if not c.execute("INSERT INTO publication_outbox(id,render_id,channel_id,title,description,made_for_kids,synthetic_media,digest) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,render_id,channel_id,title.strip(),description,kids=="yes",synthetic=="yes",digest)).fetchone():raise HTTPException(409,"Already queued or submitted")
+        return RedirectResponse("/",303)
+    @app.post("/publication-bridge/claim")
+    def claim(token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            paused=c.execute("SELECT paused FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()[0]
+            c.execute("UPDATE publication_outbox SET status='unknown',updated_at=now() WHERE status='uploading' AND updated_at<now()-interval '4 hours'")
+            if paused:return {"job":None}
+            row=c.execute("SELECT id,render_id,channel_id,title,description,made_for_kids,synthetic_media,digest FROM publication_outbox WHERE status='queued' ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+            if not row:return {"job":None}
+            c.execute("UPDATE publication_outbox SET status='uploading',updated_at=now() WHERE id=%s",(row[0],))
+        return {"job":dict(zip(("id","render_id","channel_id","title","description","made_for_kids","synthetic_media","digest"),row))}
+    @app.post("/publication-bridge/report")
+    def report(data:dict=Body(...),expected:str=Depends(auth)):
+        check(str(data.get("token","")),expected)
+        status=data.get("status");remote=data.get("remote_id")
+        if status not in ("private_uploaded","unknown","failed") or (status=="private_uploaded" and not re.fullmatch(r"[A-Za-z0-9_-]{11}",str(remote))):raise HTTPException(422)
+        with psycopg.connect() as c:
+            if not c.execute("UPDATE publication_outbox SET status=%s,remote_id=%s,updated_at=now() WHERE id=%s AND status='uploading'",(status,remote if status=="private_uploaded" else None,data.get("id"))).rowcount:raise HTTPException(409)
+        return {"ok":True}
