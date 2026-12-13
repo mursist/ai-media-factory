@@ -253,6 +253,16 @@ def scene_gallery(scenes,metadata):
         html+=f'<details><summary>Sahne promptu</summary><p>{escape(prompt or "")}</p></details></div>'
     return html+"</div>"
 
+def release_permission(cid):
+    from pathlib import Path
+    if os.getenv("YOUTUBE_PUBLIC_ENABLED")!="true" or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",cid or ""):return False
+    folder=os.getenv("YOUTUBE_TOKEN_DIR")
+    if not folder:return False
+    try:
+        data=json.loads((Path(folder)/(cid+".json")).read_text(encoding="utf-8"))
+        return "https://www.googleapis.com/auth/youtube.force-ssl" in (data.get("scopes") or [])
+    except (OSError,ValueError,TypeError):return False
+
 def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     ud,um=generation_center.usage(c)
@@ -385,6 +395,16 @@ def panel(c,token,options):
                         if key in values:html+=f'<p>{label}: {escape(str(values[key]))}</p>'
                 history=c.execute("SELECT observed_day,metrics FROM publication_metrics_daily WHERE publication_id=%s ORDER BY observed_day DESC LIMIT 14",(pub,)).fetchall()
                 if history:html+='<details><summary>Son 14 günlük ölçüm geçmişi</summary>'+''.join(f'<p>{day.isoformat()} · {escape(str(m.get("views","—")))} izlenme · {escape(str(m.get("privacy","—")))}</p>' for day,m in history)+'</details>'
+                release=c.execute("SELECT channel_id,release_status,release_at,release_error FROM publication_outbox WHERE id=%s",(pub,)).fetchone()
+                release_cid,release_state,release_at,release_error=release
+                if release_state:
+                    release_labels={"queued":"Yayın isteği sırada","sending":"YouTube'a iletiliyor","public":"Herkese açık yayın onaylandı","scheduled":"YouTube yayın zamanı onaylandı","failed":"Yayın isteği başarısız","unknown":"Sonuç belirsiz; Studio kontrolü gerekli","expired":"Yayın onayı zaman aşımına uğradı"}
+                    html+=f'<p><b>{escape(release_labels.get(release_state,release_state))}</b> {escape(str(release_error or ""))}</p>'
+                    if release_at:html+=f'<p>Planlanan saat: {escape(release_at.isoformat())}</p>'
+                if privacy=="private" and release_state in (None,"expired") and release_permission(release_cid):
+                    extra='<label>Yayın türü <select name="mode"><option value="now">Şimdi herkese açık</option><option value="schedule">Tarih ve saatte herkese açık</option></select></label><label>Planlama zamanı (Türkiye) <input type="datetime-local" name="when"></label><label><input type="checkbox" name="reviewed" value="yes" required> Bu videonun herkese açık yayınını, başlığını, hedef kitlesini ve AI beyanını onaylıyorum.</label>'
+                    html+=form("release","Herkese açık yayını onayla",extra)
+                elif privacy=="private" and not release_permission(release_cid):html+='<p>Panelden yayın için ek OAuth izni gerekir; mevcut Studio bağlantısıyla manuel yayın yapabilirsiniz.</p>'
                 html+=form("refresh_metrics","Yayın durumunu ve istatistikleri yenile")
         if state in ("preview","failed") and render and not pub and len(scenes)==4 and all(st=="downloaded" for _,_,st,_,_ in scenes):html+=form("remontage","Sahneleri yeniden montajla",'<small>Yeni video üretimi yapılmaz; mevcut sahneler korunur.</small>')
         if state=="failed" and not archived and not scenes and not render and not pub:
@@ -604,6 +624,27 @@ def register(app,auth,check):
             c.execute("UPDATE renders SET status='approved' WHERE id=%s",(render,))
             c.execute("UPDATE studio_runs SET status='uploading',publication_id=%s,updated_at=now() WHERE id=%s",(pub,rid))
         return redirect()
+    @app.post("/studio/{rid}/release")
+    def release(rid:str,mode:str=Form(...),when:str=Form(""),reviewed:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        from datetime import datetime,timezone,timedelta
+        from zoneinfo import ZoneInfo
+        if reviewed!="yes" or mode not in ("now","schedule"):raise HTTPException(422,"Herkese açık yayın için ayrı onay gerekli")
+        at=None
+        if mode=="schedule":
+            try:
+                at=datetime.strptime(when,"%Y-%m-%dT%H:%M").replace(tzinfo=ZoneInfo("Europe/Istanbul"))
+                now=datetime.now(timezone.utc)
+                if not now+timedelta(minutes=15)<=at<=now+timedelta(days=30):raise ValueError()
+            except ValueError:raise HTTPException(422,"Yayın zamanı 15 dakika–30 gün ileride olmalı (Türkiye)")
+        elif when:raise HTTPException(422,"Şimdi yayın için zaman alanını boş bırakın")
+        with psycopg.connect() as c:
+            row=c.execute("SELECT p.id,p.channel_id,p.performance,p.release_status,p.remote_id FROM studio_runs s JOIN publication_outbox p ON p.id=s.publication_id WHERE s.id=%s AND s.status='uploaded' AND p.status='private_uploaded' FOR UPDATE OF p",(rid,)).fetchone()
+            if not row or not row[4] or (row[2] or {}).get("privacy")!="private" or row[3] not in (None,"expired"):raise HTTPException(409,"Gizli video doğrulanmalı; tekrarlı/belirsiz yayın isteği kabul edilmez")
+            if not release_permission(row[1]):raise HTTPException(409,"Ek yayın OAuth izni eksik")
+            c.execute("UPDATE publication_outbox SET release_status='queued',release_at=%s,release_requested_at=now(),release_error=NULL,updated_at=now() WHERE id=%s",(at,row[0]))
+        return redirect()
+
     @app.post("/studio/{rid}/refresh_metrics")
     def refresh_metrics(rid:str,token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
