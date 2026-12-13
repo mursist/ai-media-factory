@@ -35,7 +35,7 @@ def main():
     os.umask(0o077)
     LOG.mkdir(mode=0o700,exist_ok=True)
     PLIST.parent.mkdir(parents=True,exist_ok=True)
-    data={"Label":LABEL,"ProgramArguments":["/usr/bin/caffeinate","-s",str(ROOT/".venv/bin/python"),str(ROOT/"tools/mac_start.py")],"WorkingDirectory":str(ROOT),"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":60,"StandardOutPath":str(LOG/"factory.out.log"),"StandardErrorPath":str(LOG/"factory.err.log"),"EnvironmentVariables":{"AF_NO_BROWSER":"1","PATH":str(Path.home()/".local/bin")+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}}
+    data={"Label":LABEL,"ProgramArguments":[str(ROOT/".venv/bin/python"),str(ROOT/"tools/mac_start.py")],"WorkingDirectory":str(ROOT),"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":60,"StandardOutPath":str(LOG/"factory.out.log"),"StandardErrorPath":str(LOG/"factory.err.log"),"EnvironmentVariables":{"AF_NO_BROWSER":"1","AF_KEEP_AWAKE":"1","PATH":str(Path.home()/".local/bin")+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}}
     with PLIST.open("xb") as f:plistlib.dump(data,f)
     try:call("bootstrap",DOMAIN,str(PLIST))
     except subprocess.CalledProcessError:
