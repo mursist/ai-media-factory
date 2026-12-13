@@ -240,7 +240,7 @@ def scene_gallery(scenes,metadata):
         reserved_at,started,finished,model,error,prompt=metadata[gid]
         media=''
         if st=="downloaded":
-            media=f'<video controls playsinline preload="none" src="/studio/clip/{gid}"></video><a class="scene-download" href="/studio/clip/{gid}?download=true">MP4 indir</a>'
+            media=f'<video controls playsinline preload="none" poster="/studio/clip/{gid}/poster" src="/studio/clip/{gid}"></video><a class="scene-download" href="/studio/clip/{gid}?download=true">MP4 indir</a>'
         else:
             media='<div class="scene-placeholder">'+("Video oluşturuluyor" if st in ("submitting","submitted","polling","local_running") else "Henüz video yok")+'</div>'
         timer=''
@@ -386,7 +386,7 @@ def panel(c,token,options):
                 history=c.execute("SELECT observed_day,metrics FROM publication_metrics_daily WHERE publication_id=%s ORDER BY observed_day DESC LIMIT 14",(pub,)).fetchall()
                 if history:html+='<details><summary>Son 14 günlük ölçüm geçmişi</summary>'+''.join(f'<p>{day.isoformat()} · {escape(str(m.get("views","—")))} izlenme · {escape(str(m.get("privacy","—")))}</p>' for day,m in history)+'</details>'
                 html+=form("refresh_metrics","Yayın durumunu ve istatistikleri yenile")
-        if state=="preview" and render:html+=form("remontage","Sahneleri yeniden montajla",'<small>Yeni video üretimi yapılmaz; mevcut sahneler korunur.</small>')
+        if state in ("preview","failed") and render and not pub and len(scenes)==4 and all(st=="downloaded" for _,_,st,_,_ in scenes):html+=form("remontage","Sahneleri yeniden montajla",'<small>Yeni video üretimi yapılmaz; mevcut sahneler korunur.</small>')
         if state=="failed" and not archived and not scenes and not render and not pub:
             html+=form("resume","Başarısız adımdan devam et" if pid else "Araştırmayı yeniden dene")
         if state=="failed":
@@ -520,12 +520,33 @@ def register(app,auth,check):
         with psycopg.connect() as c:
             if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
         return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4",filename=gid+".mp4" if download else None)
+    @app.get("/studio/clip/{gid}/poster")
+    def poster(gid:str,expected:str=Depends(auth)):
+        import subprocess,tempfile
+        from pathlib import Path
+        from fastapi.responses import FileResponse
+        if not re.fullmatch(r"[a-f0-9]{32}",gid):raise HTTPException(404)
+        with psycopg.connect() as c:
+            if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
+        source=inside("generated/"+gid+".mp4",{".mp4"})
+        target=source.with_suffix(".jpg")
+        if not target.is_file():
+            fd,tmp=tempfile.mkstemp(suffix=".jpg",dir=source.parent);os.close(fd)
+            try:
+                subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-ss","0.2","-i",str(source),"-frames:v","1","-vf","scale=360:-2","-q:v","4",tmp],check=True,timeout=30,capture_output=True)
+                if Path(tmp).stat().st_size<100:raise ValueError("Empty poster")
+                Path(tmp).replace(target)
+            except (OSError,ValueError,subprocess.SubprocessError):raise HTTPException(404,"Önizleme karesi bulunamadı")
+            finally:Path(tmp).unlink(missing_ok=True)
+        return FileResponse(target,media_type="image/jpeg",headers={"Cache-Control":"private, max-age=86400"})
+
     @app.post("/studio/{rid}/remontage")
     def remontage(rid:str,token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         with psycopg.connect() as c:
-            get(c,rid,"preview")
-            if not c.execute("SELECT 1 FROM studio_runs WHERE id=%s AND publication_id IS NULL",(rid,)).fetchone():raise HTTPException(409,"Yükleme kaydı var")
+            row=c.execute("SELECT status,render_id,publication_id,archived_at FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
+            if not row or row[0] not in ("preview","failed") or not row[1] or row[2] or row[3]:raise HTTPException(409,"Yeniden montaj uygun değil")
+            if not c.execute("SELECT 1 FROM renders WHERE id=%s AND status IN ('ready','failed')",(row[1],)).fetchone():raise HTTPException(409,"Montaj zaten sürüyor veya onaylanmış")
             if c.execute("SELECT count(*) FROM generations WHERE studio_run_id=%s AND status='downloaded'",(rid,)).fetchone()[0]!=4:raise HTTPException(409,"Dört sahne hazır değil")
             c.execute("UPDATE studio_runs SET status='montage_review',updated_at=now() WHERE id=%s",(rid,))
         return redirect()
