@@ -14,11 +14,15 @@ def migrate(c):
       digest TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
       remote_id TEXT, updated_at TIMESTAMPTZ DEFAULT now(), UNIQUE(render_id,channel_id))""")
 
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS performance JSONB")
+    c.execute("ALTER TABLE publication_outbox ADD COLUMN IF NOT EXISTS metrics_checked_at TIMESTAMPTZ")
+
 def panel(c,token):
     rows=c.execute("SELECT r.id,c.title,coalesce(ch.profile->>'audience','') FROM renders r JOIN contents c ON c.id=r.content_id LEFT JOIN channels ch ON ch.id=c.channel_id WHERE r.status='approved' AND c.platform='YouTube' ORDER BY r.created_at DESC LIMIT 50").fetchall()
     opts="".join(f'<option value="{rid}">{escape(title)} · {escape(audience)}</option>' for rid,title,audience in rows)
     cards="".join(f"<article><b>{escape(t)}</b><p>{escape(st)} · {escape(remote or '')}</p></article>" for t,st,remote in c.execute("SELECT title,status,remote_id FROM publication_outbox ORDER BY updated_at DESC LIMIT 20").fetchall())
-    return f"""<h2>YouTube yayın merkezi</h2><p>Onaylı yerel video, doğrulanmış UC kanal kimliği ve OAuth gerektirir. Sadece gizli yükleme; yayın için YouTube Studio kullanılır.</p><form method="post" action="/publications"><input type="hidden" name="token" value="{token}"><select name="render_id" required>{opts}</select><input name="channel_id" required placeholder="UC... kanal kimliği"><input name="title" maxlength="100" required placeholder="Video başlığı"><textarea name="description" maxlength="5000" placeholder="Açıklama"></textarea><label>Çocuklara özel <select name="kids" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label>Sentetik medya beyanı <select name="synthetic" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label><input type="checkbox" name="reviewed" value="yes" required> Bu hesaba gizli yüklemeyi onaylıyorum</label><button>Gizli yükleme kuyruğu</button></form><div class="grid">{cards}</div>"""
+    metrics="".join(f"<article><b>{escape(t)}</b><p>{escape(str(m.get('privacy','')))} · {escape(str(m.get('views','—')))} görüntülenme · {escape(str(m.get('likes','—')))} beğeni</p><small>{escape(str(m.get('retrieved_at','')))}</small></article>" for t,m in c.execute("SELECT title,performance FROM publication_outbox WHERE performance IS NOT NULL ORDER BY metrics_checked_at DESC LIMIT 20").fetchall())
+    return f"""<h2>YouTube yayın merkezi</h2><p>Onaylı yerel video, doğrulanmış UC kanal kimliği ve OAuth gerektirir. Sadece gizli yükleme; yayın için YouTube Studio kullanılır.</p><form method="post" action="/publications"><input type="hidden" name="token" value="{token}"><select name="render_id" required>{opts}</select><input name="channel_id" required placeholder="UC... kanal kimliği"><input name="title" maxlength="100" required placeholder="Video başlığı"><textarea name="description" maxlength="5000" placeholder="Açıklama"></textarea><label>Çocuklara özel <select name="kids" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label>Sentetik medya beyanı <select name="synthetic" required><option value="">Seçin</option><option value="yes">Evet</option><option value="no">Hayır</option></select></label><label><input type="checkbox" name="reviewed" value="yes" required> Bu hesaba gizli yüklemeyi onaylıyorum</label><button>Gizli yükleme kuyruğu</button></form><div class="grid">{cards}</div><h3>Performans ölçümleri</h3><p>Yalnızca kendi yüklemeleriniz; gizli videoların sayıları kamuya açık içerik stratejisi için kullanılmaz.</p><div class="grid">{metrics}</div>"""
 
 def register(app,auth,check):
     @app.post("/publications")
@@ -52,4 +56,28 @@ def register(app,auth,check):
         if status not in ("private_uploaded","unknown","failed") or (status=="private_uploaded" and not re.fullmatch(r"[A-Za-z0-9_-]{11}",str(remote))):raise HTTPException(422)
         with psycopg.connect() as c:
             if not c.execute("UPDATE publication_outbox SET status=%s,remote_id=%s,updated_at=now() WHERE id=%s AND status='uploading'",(status,remote if status=="private_uploaded" else None,data.get("id"))).rowcount:raise HTTPException(409)
+        return {"ok":True}
+
+    @app.post("/metrics-bridge/claim")
+    def metrics_claim(token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT id,channel_id,remote_id FROM publication_outbox WHERE status='private_uploaded' AND remote_id IS NOT NULL AND (metrics_checked_at IS NULL OR metrics_checked_at<now()-interval '24 hours') ORDER BY metrics_checked_at NULLS FIRST FOR UPDATE SKIP LOCKED LIMIT 1").fetchone()
+            if not row:return {"job":None}
+            c.execute("UPDATE publication_outbox SET metrics_checked_at=now() WHERE id=%s",(row[0],))
+        return {"job":dict(zip(("id","channel_id","remote_id"),row))}
+    @app.post("/metrics-bridge/report")
+    def metrics_report(data:dict=Body(...),expected:str=Depends(auth)):
+        check(str(data.get("token","")),expected)
+        from datetime import datetime,timezone
+        m=data.get("metrics",{})
+        if not isinstance(m,dict) or m.get("privacy") not in ("private","unlisted","public"):raise HTTPException(422)
+        clean={"privacy":m["privacy"],"retrieved_at":datetime.now(timezone.utc).isoformat()}
+        for key in ("views","likes","comments"):
+            val=m.get(key)
+            if val is not None:
+                if type(val) is not int or not 0<=val<=10**15:raise HTTPException(422)
+                clean[key]=val
+        with psycopg.connect() as c:
+            if not c.execute("UPDATE publication_outbox SET performance=%s::jsonb,metrics_checked_at=now() WHERE id=%s AND status='private_uploaded'",(json.dumps(clean),data.get("id"))).rowcount:raise HTTPException(404)
         return {"ok":True}
