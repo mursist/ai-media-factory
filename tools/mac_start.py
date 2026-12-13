@@ -60,7 +60,7 @@ def main():
         start("bridge")
         print("Mac factory: http://127.0.0.1:8000 | Ctrl+C to stop",flush=True)
         print("Cloud video mode: explicit quote approval and private upload only.",flush=True)
-        webbrowser.open("http://127.0.0.1:8000")
+        if os.getenv("AF_NO_BROWSER")!="1":webbrowser.open("http://127.0.0.1:8000")
         while True:
             time.sleep(5)
             if any(p.poll() is not None for p in children.values()):
