@@ -328,7 +328,9 @@ def panel(c,token,options):
             else:html+=form("requote","Fiyatları yenile")
         if state=="montage_review":
             extra='<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; montajı onaylıyorum</label>'
-            if os.getenv("OPENAI_EDIT_API_KEY"):extra+='<label><input type="checkbox" name="ai_edit" value="yes"> AI kare analizi ve akıllı kesme (OpenAI API ayrıca ücretlenebilir)</label>'
+            if os.getenv("OPENAI_EDIT_API_KEY"):extra+='<label><input type="checkbox" name="ai_edit" value="yes"> AI kare analizi ve akıllı kesme (OpenAI API ayrıca ücretlenebilir; örnek kareler gönderilir)</label>'
+            if plan and plan.get("narration"):
+                extra+='<label>Seslendirme <select name="voice"><option value="local">Mac yerel ses</option><option value="hannah">Groq Hannah · API</option><option value="troy">Groq Troy · API</option></select></label><label><input type="checkbox" name="transcribe" value="yes"> Groq zaman damgalı altyazı · API</label>'
             html+=form("montage","Montajı başlat",extra)
         if render and state in ("preview","uploaded","failed","rejected"):
             report=c.execute("SELECT quality_report FROM renders WHERE id=%s",(render,)).fetchone()
@@ -375,6 +377,14 @@ def panel(c,token,options):
                 privacy=metrics.get("privacy")
                 html+=f'<p><b>{"YouTube’da herkese açık" if privacy=="public" else "YouTube’da liste dışı" if privacy=="unlisted" else "Gizli yükleme tamamlandı"}</b> · {escape(channel_name)}</p><p><a target="_blank" rel="noopener noreferrer" href="https://studio.youtube.com/video/{escape(remote[0])}/edit">YouTube Studio’da aç ve yayınla</a></p>'
                 if metrics:html+=f'<p>İzlenme: {escape(str(metrics.get("views","—")))} · Beğeni: {escape(str(metrics.get("likes","—")))} · Yorum: {escape(str(metrics.get("comments","—")))}</p><small>Son ölçüm: {escape(str(metrics.get("retrieved_at","")))}</small>'
+                analytics=metrics.get("analytics",{})
+                if analytics:
+                    values=analytics.get("values",{})
+                    html+=f'<p><b>YouTube Analytics · {escape(analytics["start"])} – {escape(analytics["end"])}</b></p>'
+                    for key,label in (("estimatedMinutesWatched","İzlenme süresi (dk)"),("averageViewDuration","Ort. izlenme (sn)"),("averageViewPercentage","Ort. izlenme yüzdesi"),("subscribersGained","Kazanılan abone"),("subscribersLost","Kaybedilen abone")):
+                        if key in values:html+=f'<p>{label}: {escape(str(values[key]))}</p>'
+                history=c.execute("SELECT observed_day,metrics FROM publication_metrics_daily WHERE publication_id=%s ORDER BY observed_day DESC LIMIT 14",(pub,)).fetchall()
+                if history:html+='<details><summary>Son 14 günlük ölçüm geçmişi</summary>'+''.join(f'<p>{day.isoformat()} · {escape(str(m.get("views","—")))} izlenme · {escape(str(m.get("privacy","—")))}</p>' for day,m in history)+'</details>'
                 html+=form("refresh_metrics","Yayın durumunu ve istatistikleri yenile")
         if state=="preview" and render:html+=form("remontage","Sahneleri yeniden montajla",'<small>Yeni video üretimi yapılmaz; mevcut sahneler korunur.</small>')
         if state=="failed" and not archived and not scenes and not render and not pub:
@@ -486,7 +496,7 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='quote_queued',cost=NULL,updated_at=now() WHERE studio_run_id=%s",(rid,))
         return redirect()
     @app.post("/studio/{rid}/montage")
-    def montage(rid:str,reviewed:str=Form(""),ai_edit:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def montage(rid:str,reviewed:str=Form(""),ai_edit:str=Form(""),voice:str=Form("local"),transcribe:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes":raise HTTPException(422)
         with psycopg.connect() as c:
@@ -497,7 +507,9 @@ def register(app,auth,check):
             for path in clips:inside(path,{".mp4"})
             render=uuid.uuid4().hex
             if ai_edit=="yes" and not os.getenv("OPENAI_EDIT_API_KEY"):raise HTTPException(409,"AI montaj API bağlantısı eksik")
-            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True,"ai_edit":ai_edit=="yes","studio":True}
+            if voice not in ("local","hannah","troy") or transcribe not in ("","yes"):raise HTTPException(422,"Ses ayarı geçersiz")
+            if (voice!="local" or transcribe=="yes") and (not plan["narration"].strip() or not os.getenv("LLM_API_KEY")):raise HTTPException(409,"Groq ses bağlantısı ve anlatım gerekli")
+            manifest={"clips":clips,"narration":plan["narration"],"voice":voice,"language":"en","transcribe":transcribe=="yes","preserve_audio":True,"ai_edit":ai_edit=="yes","studio":True}
             if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render,cid,json.dumps(manifest))).fetchone():raise HTTPException(409,"Montaj zaten sırada")
             c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
         return redirect()
