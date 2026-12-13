@@ -35,3 +35,15 @@ class StudioFlowTests(unittest.TestCase):
         self.assertIn("15 kredi rezerve",html)
     def test_empty_scene_gallery(self):
         self.assertEqual(scene_gallery([],{}),"")
+
+    def test_shared_visual_bible_repeats_in_each_scene(self):
+        plan=sample()
+        plan["visual_bible"]="An adult builder wearing a red jacket, brown boots, same snowy clearing and same cedar shelter."
+        validated=plan_from_text(json.dumps(plan))
+        self.assertEqual(validated["visual_bible"],plan["visual_bible"])
+        self.assertTrue(all(plan["visual_bible"] in scene["prompt"] for scene in validated["scenes"]))
+        self.assertNotIn("previous frame",validated["scenes"][0]["prompt"])
+        self.assertIn("previous frame",validated["scenes"][1]["prompt"])
+    def test_invalid_visual_bible(self):
+        plan=sample();plan["visual_bible"]="x"*651
+        with self.assertRaises(ValueError):plan_from_text(json.dumps(plan))
