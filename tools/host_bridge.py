@@ -85,7 +85,13 @@ def download(url,rid):
 
 def process(j):
     rid=j["id"];action=j["action"];data={"id":rid,"action":action}
-    params=["seedance_2_5","--mode","t2v","--resolution","720p","--prompt",j["prompt"],"--duration",str(j["duration"]),"--aspect_ratio","9:16"]
+    model=j.get("model","seedance_2_5")
+    if model=="seedance_2_5":params=[model,"--mode","t2v","--resolution","720p"]
+    elif model=="wan3_0":params=[model,"--resolution","720p","--generate_audio","true"]
+    else:
+        call("/bridge/report",{**data,"result":"failed"})
+        return
+    params+=["--prompt",j["prompt"],"--duration",str(j["duration"]),"--aspect_ratio","9:16"]
     try:
         if action=="quoting":
             data.update(result="quoted",cost=str(cost(cli("generate","cost",*params))))
@@ -173,6 +179,11 @@ def main():
         lock=(ROOT/"bridge.lock").open("a+b");lock.seek(0)
         try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:return
+    else:
+        import fcntl
+        lock=(ROOT/"bridge.lock").open("a+b")
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return
     while True:
         try:
             if config().get("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true":
