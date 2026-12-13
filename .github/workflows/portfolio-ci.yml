@@ -45,6 +45,9 @@ jobs:
               return urllib.request.urlopen(req,timeout=10).read().decode()
           html=get()
           assert 'class="office"' in html and 'Çaycı' in html
+          for page in ('home','office','channels','production','jobs','research','generation','render','publish','calendar','finance'):
+              assert 'id="'+page+'"' in html and 'data-page="'+page+'"' in html
+          assert html.count('Yerel taslak · henüz bağlanmadı')==4
           for name in ('WildHaven Builds','Pebble &amp; Pip Kids','Little Tale Cinema','Tiny Forge Worlds'):
               assert name in html, name
           token=re.search(r'name="token" value="([a-f0-9]+)"',html).group(1)
