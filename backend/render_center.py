@@ -100,6 +100,9 @@ def tick():
         root=ROOT/"renders"/rid
         root.mkdir(parents=True,exist_ok=False)
         clips=[str(inside(p,{".mp4",".mov",".webm"})) for p in m["clips"]]
+        if m.get("ai_edit"):
+            from ai_edit import plan_and_trim
+            clips=plan_and_trim(clips,root)
         voice=None; captions=None
         if m["narration"].strip():
             text=root/"narration.txt";text.write_text(m["narration"],encoding="utf-8")
