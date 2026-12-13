@@ -133,10 +133,10 @@ def panel(c,token,options):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
             if all(x[4] for x in scenes):
-                extra=f'<label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>'
+                extra=f'<input type="hidden" name="quoted_total" value="{total}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>'
                 if ud+total>day or um+total>month:
                     nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
-                    extra+=f'<label><input type="checkbox" name="raise_budget" value="yes" required> Bu üretim için günlük limiti {nd}, aylık limiti {nm} krediye yükseltmeyi onaylıyorum</label>'
+                    extra+=f'<input type="hidden" name="approved_day" value="{nd}"><input type="hidden" name="approved_month" value="{nm}"><label><input type="checkbox" name="raise_budget" value="yes" required> Bu üretim için günlük limiti {nd}, aylık limiti {nm} krediye yükseltmeyi onaylıyorum</label>'
                 html+=form("approve","Video üretimini onayla",extra)
             else:html+=form("requote","Fiyatları yenile")
         if state=="montage_review":
@@ -175,7 +175,7 @@ def register(app,auth,check):
             c.execute("UPDATE factory_settings SET paused=false WHERE id=1")
         return redirect()
     @app.post("/studio/{rid}/approve")
-    def approve(rid:str,reviewed:str=Form(""),raise_budget:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
+    def approve(rid:str,quoted_total:str=Form(...),reviewed:str=Form(""),raise_budget:str=Form(""),approved_day:int=Form(0),approved_month:int=Form(0),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if reviewed!="yes":raise HTTPException(422)
         with psycopg.connect() as c:
@@ -184,11 +184,12 @@ def register(app,auth,check):
             rows=c.execute("SELECT status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s FOR UPDATE",(rid,)).fetchall()
             if len(rows)!=4 or not all(st=="quoted" and cost is not None and fresh for st,cost,fresh in rows):raise HTTPException(409,"Tüm fiyatlar hazır ve güncel olmalı")
             total=sum(x[1] for x in rows);ud,um=generation_center.usage(c)
+            if generation_center.money(quoted_total)!=total:raise HTTPException(409,"Fiyat değişti; sayfayı yenileyip tekrar onaylayın")
             if paused:raise HTTPException(409,"Kuyruk duraklatılmış")
             if ud+total>day or um+total>month:
                 if raise_budget!="yes":raise HTTPException(409,"Kredi bütçesi yetersiz")
                 nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
-                if nm>100000:raise HTTPException(409,"Bütçe üst sınırı aşıldı")
+                if nm>100000 or approved_day!=nd or approved_month!=nm:raise HTTPException(409,"Bütçe değişti; güncel değerleri tekrar onaylayın")
                 c.execute("UPDATE factory_settings SET credit_day=%s,credit_month=%s WHERE id=1",(nd,nm))
             c.execute("UPDATE generations SET status='approved',reserved_at=now(),updated_at=now() WHERE studio_run_id=%s",(rid,))
             c.execute("UPDATE studio_runs SET status='generating',updated_at=now() WHERE id=%s",(rid,))
@@ -213,7 +214,7 @@ def register(app,auth,check):
             clips=["generated/"+gid+".mp4" for gid,st in rows]
             for path in clips:inside(path,{".mp4"})
             render=uuid.uuid4().hex
-            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False}
+            manifest={"clips":clips,"narration":plan["narration"],"voice":"local","language":"en","transcribe":False,"preserve_audio":True}
             if not c.execute("INSERT INTO renders(id,content_id,manifest) VALUES (%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING id",(render,cid,json.dumps(manifest))).fetchone():raise HTTPException(409,"Montaj zaten sırada")
             c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
         return redirect()
