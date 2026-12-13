@@ -49,7 +49,13 @@ def plan_from_text(raw):
         if not isinstance(p,str) or not 30<=len(p.strip())<=3500 or p.lstrip().startswith("-"):raise ValueError("Invalid prompt")
         clean.append({"duration":5,"prompt":p.strip()})
     if len(narration.split())>36:raise ValueError("Narration too long")
-    return {"title":title,"description":description,"potential":rationale,"narration":narration,"scenes":clean}
+    bible=data.get("visual_bible","")
+    if not isinstance(bible,str) or len(bible)>650:raise ValueError("Visual bible")
+    bible=bible.strip()
+    if bible:
+        for i,scene in enumerate(clean):
+            scene["prompt"]=("Shared visual identity: "+bible+". "+("Continue exactly from the provided previous frame. " if i else "")+scene["prompt"])[:3500]
+    return {"title":title,"description":description,"potential":rationale,"narration":narration,"scenes":clean,"visual_bible":bible}
 
 NICHE_QUERIES={
     "@WildHavenBuilds":["forest cabin build shorts","off grid cabin transformation shorts"],
@@ -100,8 +106,10 @@ def tick(run_task):
                 plan=plan_from_text(run_task("DIRECTOR",title,platform,language,context=context,profile=profile))
                 with psycopg.connect() as c:
                     local=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
+                    continuity=cloud_mode() and not local
+                    if continuity and not plan.get("visual_bible"):raise ValueError("Shared visual identity missing")
                     for n,scene in enumerate(plan["scenes"],1):
-                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost,provider_model) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],local_engine.engine_name() if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None,"wan3_0" if cloud_mode() else "seedance_2_5"))
+                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost,provider_model,continuity) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],local_engine.engine_name() if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None,"wan3_0" if cloud_mode() else "seedance_2_5",continuity))
                     c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
         except Exception as exc:
             reason=type(exc).__name__
@@ -203,6 +211,10 @@ def panel(c,token,options):
         scenes=c.execute("SELECT id,scene_no,status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()
         if plan:
             html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
+        if plan and plan.get("visual_bible"):
+            html+=f'<details><summary>Karakter ve mekân referansı</summary><p>{escape(plan["visual_bible"])}</p></details>'
+        if scenes and c.execute("SELECT EXISTS(SELECT 1 FROM generations WHERE studio_run_id=%s AND continuity)",(rid,)).fetchone()[0]:
+            html+='<p><b>Sahne devamlılığı:</b> 2–4. sahneler önceki klibin sonuna yakın kareyi başlangıç görseli olarak kullanır. Bu nedenle aynı video içinde sırayla üretilir; farklı videolar paralel olabilir. Görsel tutarlılık garanti değildir.</p>'
         if scenes:
             metadata={row[0]:row[1:] for row in c.execute("SELECT id,reserved_at,production_started_at,production_finished_at,CASE WHEN engine='higgsfield' THEN provider_model ELSE engine END,error,prompt FROM generations WHERE studio_run_id=%s",(rid,)).fetchall()}
             html+=scene_gallery(scenes,metadata)
@@ -227,7 +239,7 @@ def panel(c,token,options):
             total=sum(x[3] for x in scenes)
             html+=f'<p><b>4 sahne · 20 saniye · toplam {credit_text(total)} kredi</b></p>'
             if all(x[4] for x in scenes):
-                extra=f'<input type="hidden" name="quoted_total" value="{total}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {credit_text(total)} krediyi onaylıyorum</label>'
+                extra=f'<input type="hidden" name="quoted_total" value="{total}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {credit_text(total)} kredi üst sınırını onaylıyorum; devamlılık için üretilen kareler Higgsfield’a gönderilebilir</label>'
                 if ud+total>day or um+total>month:
                     nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
                     extra+=f'<input type="hidden" name="approved_day" value="{nd}"><input type="hidden" name="approved_month" value="{nm}"><label><input type="checkbox" name="raise_budget" value="yes" required> Bu üretim için günlük limiti {nd}, aylık limiti {nm} krediye yükseltmeyi onaylıyorum</label>'
