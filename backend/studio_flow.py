@@ -128,12 +128,15 @@ def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     ud,um=generation_center.usage(c)
     cards=[]
+    channel_rows=c.execute("SELECT id,name FROM channels WHERE platform='YouTube' ORDER BY name").fetchall()
+    channel_choices='<option value="0">Tüm kanallar · otomatik seçim</option>'+''.join(f'<option value="{cid}">{escape(name)}</option>' for cid,name in channel_rows)
     configured=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
     local_ready=configured and local_engine.ready()
     engine_label="Hazır · 0 Higgsfield kredisi" if local_ready else "Başlatılıyor veya model henüz erişilemiyor" if configured else "Kurulum bekleniyor"
     engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>Yerel üretim motoru</b><small>{engine_label}</small></div><span class="engine-tag">SDXL / GPU</span></div>'
-    for rid,title,state,pid,plan,stats,render,pub,error in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error FROM studio_runs s JOIN contents x ON x.id=s.content_id ORDER BY s.created_at DESC LIMIT 20").fetchall():
-        html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
+    for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\') FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
+        category="approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state in ("uploaded","rejected") else "attention" if state=="failed" else "active"
+        html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
         if stats and "peak_views" in stats:
@@ -196,9 +199,11 @@ def panel(c,token,options):
         if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
-    return f"""<h2>Tek tuşlu üretim</h2><p>Sistem sıradaki kullanılmamış fikri kanallar arasında dengeli seçebilir; isterseniz bir içerik belirleyin. Araştırma, 8 ajan ve potansiyel değerlendirmesi otomatik. Yerel demo sıfır Higgsfield kredisiyle; premium üretim ayrı fiyat ve onayla. Üretim, montaj ve gizli yükleme ayrı onay gerektirir.</p><p>Higgsfield köprüsü: {"açık" if bridge else "kapalı — önce kurulum kontrolü"} · Günlük {ud}/{day} · Aylık {um}/{month} kredi. Gerekiyorsa bütçeyi üretim onayı sırasında açıkça yükseltebilirsiniz. Premium mod için en az bir 100 bin izlenmeli araştırma örneği gerekir. Bu yerel rezervasyon sınırıdır, sağlayıcı fiyat garantisi değildir.</p>
-<form method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><select name="content_id" required><option value="0">Sistem sıradaki fikri seçsin</option>{options}</select><button>İçeriği otomatik hazırla</button></form>
-{engine_status}<div id="studio-runs">{''.join(cards) or '<p>Henüz otomatik üretim yok.</p>'}</div>"""
+    return f"""<div class="studio-intro"><h2>İçerik stüdyosu</h2><p>Kanalı seçin, üretimi başlatın. Araştırma ve ajanlar otomatik çalışır; kararlar size aittir.</p></div>
+<form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
+{engine_status}
+<div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button></div>
+<div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
 
 def register(app,auth,check):
     def get(c,rid,status):
@@ -207,16 +212,18 @@ def register(app,auth,check):
         return row
     def redirect():return RedirectResponse("/#automation",303)
     @app.post("/studio/start")
-    def start(content_id:int=Form(...),token:str=Form(...),expected:str=Depends(auth)):
+    def start(content_id:int=Form(0),channel_id:int=Form(0),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
         if not os.getenv("YOUTUBE_DATA_API_KEY") or not os.getenv("LLM_API_KEY") or os.getenv("WORKER_ENABLED")!="true":raise HTTPException(409,"Araştırma ve Groq bağlantıları gerekli")
         with psycopg.connect() as c:
             c.execute("SELECT id FROM factory_settings WHERE id=1 FOR UPDATE")
+            if channel_id<0 or (channel_id and not c.execute("SELECT 1 FROM channels WHERE id=%s AND platform='YouTube'",(channel_id,)).fetchone()):raise HTTPException(422,"Geçerli YouTube kanalı seçin")
             if content_id==0:
-                selected=c.execute("""SELECT x.id FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.platform=\'YouTube\' AND x.stage=\'Fikir\' AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id AND j.status IN (\'queued\',\'running\')) AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id AND g.status IN (\'quote_queued\',\'quoting\',\'quoted\',\'approved\',\'submitting\',\'submitted\',\'polling\',\'unknown\')) ORDER BY (SELECT count(*) FROM studio_runs s JOIN contents old ON old.id=s.content_id WHERE old.channel_id=x.channel_id),x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED""").fetchone()
+                selected=c.execute("""SELECT x.id FROM contents x JOIN channels ch ON ch.id=x.channel_id WHERE x.platform=\'YouTube\' AND x.stage=\'Fikir\' AND (%s=0 OR x.channel_id=%s) AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id AND j.status IN (\'queued\',\'running\')) AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id AND g.status IN (\'quote_queued\',\'quoting\',\'quoted\',\'approved\',\'submitting\',\'submitted\',\'polling\',\'unknown\')) ORDER BY (SELECT count(*) FROM studio_runs s JOIN contents old ON old.id=s.content_id WHERE old.channel_id=x.channel_id),x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED""",(channel_id,channel_id)).fetchone()
                 if not selected:raise HTTPException(409,"Yeni kullanılmamış fikir yok; mevcut bir fikri seçin")
                 content_id=selected[0]
             if not c.execute("SELECT id FROM contents WHERE id=%s AND platform='YouTube' AND channel_id IS NOT NULL FOR UPDATE",(content_id,)).fetchone():raise HTTPException(404,"Kanal atanmış içerik seçin")
+            if channel_id and not c.execute("SELECT 1 FROM contents WHERE id=%s AND channel_id=%s",(content_id,channel_id)).fetchone():raise HTTPException(422,"İçerik seçilen kanala ait değil")
             if c.execute("SELECT 1 FROM jobs WHERE content_id=%s AND status IN ('queued','running')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut görev zinciri sürüyor")
             if c.execute("SELECT 1 FROM generations WHERE content_id=%s AND status IN ('quote_queued','quoting','quoted','approved','submitting','submitted','polling','unknown')",(content_id,)).fetchone():raise HTTPException(409,"Mevcut sahne işlemi var")
             if not c.execute("INSERT INTO studio_runs(id,content_id) VALUES (%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,content_id)).fetchone():raise HTTPException(409,"Bu içerik zaten otomatik üretimde")
