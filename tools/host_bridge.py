@@ -110,6 +110,39 @@ def process(j):
     # If reporting fails, the API lease expires safely. Never replay a paid action.
     call("/bridge/report",data)
 
+def upload_private(j):
+    # OAuth files are local to this Windows user. Validate channel and video hash again.
+    status="failed";remote=None
+    try:
+        from google.oauth2.credentials import Credentials
+        from google.auth.transport.requests import Request as GoogleRequest
+        from googleapiclient.discovery import build
+        from googleapiclient.http import MediaFileUpload
+        from youtube_channel import SCOPES,store
+        cid=j["channel_id"]
+        secret_dir=config().get("YOUTUBE_TOKEN_DIR","")
+        if not secret_dir:raise ValueError("YouTube token directory not configured")
+        p=Path(secret_dir)/(cid+".json")
+        c=Credentials.from_authorized_user_file(str(p),SCOPES)
+        if c.expired and c.refresh_token:c.refresh(GoogleRequest())
+        if not c.valid:raise ValueError("OAuth expired")
+        yt=build("youtube","v3",credentials=c,cache_discovery=False)
+        items=yt.channels().list(part="id",mine=True,maxResults=50).execute().get("items",[])
+        if len(items)!=1 or items[0]["id"]!=cid:raise ValueError("Wrong channel")
+        store(p,c.to_json())
+        rid=uuid.UUID(j["render_id"]).hex
+        file=ROOT/"media"/"renders"/rid/"final.mp4"
+        with file.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+        if digest!=j["digest"]:raise ValueError("Approved video changed")
+        body={"snippet":{"title":j["title"],"description":j["description"],"categoryId":"22"},"status":{"privacyStatus":"private","selfDeclaredMadeForKids":j["made_for_kids"],"containsSyntheticMedia":j["synthetic_media"]}}
+        status="unknown"
+        req=yt.videos().insert(part="snippet,status",body=body,media_body=MediaFileUpload(str(file),mimetype="video/mp4",resumable=True,chunksize=8*1024*1024))
+        response=None
+        while response is None:_,response=req.next_chunk(num_retries=0)
+        remote=response["id"];status="private_uploaded"
+    except Exception as exc:print("YouTube:",type(exc).__name__,flush=True)
+    call("/publication-bridge/report",{"id":j["id"],"status":status,"remote_id":remote})
+
 def main():
     if os.name=="nt":
         import msvcrt
@@ -121,6 +154,9 @@ def main():
             if config().get("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true":
                 j=call("/bridge/claim",{},True)["job"]
                 if j:process(j)
+            if config().get("YOUTUBE_BRIDGE_ENABLED","false").lower()=="true":
+                j=call("/publication-bridge/claim",{},True)["job"]
+                if j:upload_private(j)
         except Exception as exc:print("Bridge:",type(exc).__name__,flush=True)
         time.sleep(10)
 if __name__=="__main__":main()
