@@ -147,7 +147,7 @@ def upload_private(j):
         secret_dir=config().get("YOUTUBE_TOKEN_DIR","")
         if not secret_dir:raise ValueError("YouTube token directory not configured")
         p=Path(secret_dir)/(cid+".json")
-        c=Credentials.from_authorized_user_file(str(p),SCOPES)
+        c=Credentials.from_authorized_user_file(str(p))
         if c.expired and c.refresh_token:c.refresh(GoogleRequest())
         if not c.valid:raise ValueError("OAuth expired")
         yt=build("youtube","v3",credentials=c,cache_discovery=False)
@@ -167,6 +167,49 @@ def upload_private(j):
     except Exception as exc:print("YouTube:",type(exc).__name__,flush=True)
     call("/publication-bridge/report",{"id":j["id"],"status":status,"remote_id":remote})
 
+def release_video(j):
+    """Update only the explicitly approved existing private video. Never retry uncertain writes."""
+    state="failed";error=None
+    try:
+        from datetime import datetime,timezone,timedelta
+        from google.oauth2.credentials import Credentials
+        from google.auth.transport.requests import Request as GoogleRequest
+        from googleapiclient.discovery import build
+        from youtube_channel import store
+        import re
+        cid=j["channel_id"];vid=j["remote_id"]
+        if config().get("YOUTUBE_PUBLIC_ENABLED")!="true" or not re.fullmatch(r"UC[A-Za-z0-9_-]{22}",cid) or not re.fullmatch(r"[A-Za-z0-9_-]{11}",vid):raise ValueError("Release disabled or invalid identity")
+        p=Path(config()["YOUTUBE_TOKEN_DIR"])/(cid+".json")
+        c=Credentials.from_authorized_user_file(str(p))
+        if not c.has_scopes(["https://www.googleapis.com/auth/youtube.force-ssl"]):raise ValueError("Additional OAuth permission missing")
+        if c.expired and c.refresh_token:c.refresh(GoogleRequest())
+        if not c.valid:raise ValueError("OAuth expired")
+        yt=build("youtube","v3",credentials=c,cache_discovery=False)
+        items=yt.channels().list(part="id",mine=True,maxResults=50).execute().get("items",[])
+        if len(items)!=1 or items[0]["id"]!=cid:raise ValueError("Wrong channel")
+        store(p,c.to_json())
+        rows=yt.videos().list(part="snippet,status",id=vid).execute().get("items",[])
+        if len(rows)!=1 or rows[0]["snippet"]["channelId"]!=cid:raise ValueError("Wrong video")
+        old=rows[0]["status"]
+        if old.get("privacyStatus")!="private" or old.get("publishAt") or old.get("uploadStatus")!="processed":raise ValueError("Video not processed, already scheduled or no longer private")
+        status={k:old[k] for k in ("license","embeddable","publicStatsViewable") if k in old}
+        status.update(selfDeclaredMadeForKids=j["made_for_kids"],containsSyntheticMedia=j["synthetic_media"],privacyStatus="public")
+        if j.get("release_at"):
+            at=datetime.fromisoformat(j["release_at"])
+            if at<datetime.now(timezone.utc)+timedelta(minutes=5):raise ValueError("Schedule expired")
+            status.update(privacyStatus="private",publishAt=at.astimezone(timezone.utc).isoformat().replace("+00:00","Z"))
+        state="unknown"
+        result=yt.videos().update(part="status",body={"id":vid,"status":status}).execute(num_retries=0)
+        returned=result.get("status",{})
+        if returned.get("privacyStatus")=="public" and not j.get("release_at"):state="public"
+        elif returned.get("privacyStatus")=="private" and j.get("release_at") and returned.get("publishAt"):
+            if abs((datetime.fromisoformat(returned["publishAt"].replace("Z","+00:00"))-at).total_seconds())<2:state="scheduled"
+        if state=="unknown":error="Provider response requires Studio verification"
+    except Exception as exc:
+        error=type(exc).__name__
+        print("YouTube release:",error,flush=True)
+    call("/release-bridge/report",{"id":j["id"],"status":state,"error":error})
+
 def refresh_metrics(j):
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request as GoogleRequest
@@ -176,7 +219,7 @@ def refresh_metrics(j):
     secret_dir=config().get("YOUTUBE_TOKEN_DIR","")
     if not secret_dir:raise ValueError("Token directory missing")
     p=Path(secret_dir)/(cid+".json")
-    c=Credentials.from_authorized_user_file(str(p),SCOPES)
+    c=Credentials.from_authorized_user_file(str(p))
     if c.expired and c.refresh_token:c.refresh(GoogleRequest())
     if not c.valid:raise ValueError("OAuth expired")
     yt=build("youtube","v3",credentials=c,cache_discovery=False)
@@ -225,6 +268,9 @@ def main():
             if config().get("YOUTUBE_BRIDGE_ENABLED","false").lower()=="true":
                 j=call("/publication-bridge/claim",{},True)["job"]
                 if j:upload_private(j)
+                if config().get("YOUTUBE_PUBLIC_ENABLED","false")=="true":
+                    j=call("/release-bridge/claim",{},True)["job"]
+                    if j:release_video(j)
                 j=call("/metrics-bridge/claim",{},True)["job"]
                 if j:refresh_metrics(j)
         except Exception as exc:print("Bridge:",type(exc).__name__,flush=True)
