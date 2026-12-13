@@ -136,6 +136,33 @@ def flow_steps(state):
     current=next((i for i,(_,states) in enumerate(stages) if state in states),-1)
     return '<div class="flow-steps">'+''.join(f'<div class="flow-step {"done" if (current>=0 and i<current) or state=="uploaded" else "current" if i==current else ""}"><b>{"✓" if (current>=0 and i<current) or state=="uploaded" else str(i+1)}</b>{label}</div>' for i,(label,_) in enumerate(stages))+'</div>'
 
+def credit_text(value):
+    return format(value.normalize(),"f") if value is not None else "—"
+
+def scene_gallery(scenes,metadata):
+    labels={"quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı · sırada","submitting":"Sağlayıcıya gönderiliyor","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
+    done=sum(st=="downloaded" for _,_,st,_,_ in scenes)
+    active=sum(st in ("submitting","submitted","polling","local_running") for _,_,st,_,_ in scenes)
+    reserved=sum(cost for gid,_,_,cost,_ in scenes if cost is not None and metadata[gid][0] is not None)
+    html=f'<div class="scene-progress"><div><b>Video sahneleri · {done}/{len(scenes)} hazır</b><small>{active} aktif · {credit_text(Decimal(reserved))} kredi rezerve (kesin sağlayıcı harcaması değil)</small></div><progress max="{len(scenes)}" value="{done}"></progress><small>%{round(100*done/len(scenes))} sahne tamamlandı; sağlayıcı iç ilerlemesi değil.</small></div>'
+    html+='<div class="scene-grid">'
+    for gid,n,st,cost,_ in scenes:
+        reserved_at,started,finished,model,error,prompt=metadata[gid]
+        media=''
+        if st=="downloaded":
+            media=f'<video controls playsinline preload="none" src="/studio/clip/{gid}"></video><a class="scene-download" href="/studio/clip/{gid}?download=true">MP4 indir</a>'
+        else:
+            media='<div class="scene-placeholder">'+("Video oluşturuluyor" if st in ("submitting","submitted","polling","local_running") else "Henüz video yok")+'</div>'
+        timer=''
+        begin=started or reserved_at
+        if begin and st in ("approved","submitting","submitted","polling","local_running","downloaded","failed","unknown","cancelled"):
+            if finished:timer=f'<small>Süre: {max(0,int((finished-begin).total_seconds()))//60} dk {max(0,int((finished-begin).total_seconds()))%60:02d} sn</small>'
+            elif st in ("approved","submitting","submitted","polling","local_running"):timer=f'<small>{ "Üretim" if started else "Onaydan beri" }: <span data-elapsed-from="{begin.isoformat()}">—</span></small>'
+        html+=f'<div class="scene-tile" data-scene-id="{gid}"><small>SAHNE {n:02d} · 5 sn</small><b>{escape(labels.get(st,st))}</b><span>{credit_text(cost)} kredi</span>{timer}{media}<small>{escape(model or "")}</small>'
+        if error:html+=f'<small class="flow-error">{escape(error)}</small>'
+        html+=f'<details><summary>Sahne promptu</summary><p>{escape(prompt or "")}</p></details></div>'
+    return html+"</div>"
+
 def panel(c,token,options):
     day,month=c.execute("SELECT credit_day,credit_month FROM factory_settings WHERE id=1").fetchone()
     ud,um=generation_center.usage(c)
@@ -155,7 +182,7 @@ def panel(c,token,options):
     engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>{engine_title}</b><small>{engine_label}</small></div><span class="engine-tag">{engine_tag}</span></div>'
     for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name,archived in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\'),s.archived_at FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
         category="archive" if archived or state=="rejected" else "approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state=="uploaded" else "attention" if state=="failed" else "active"
-        html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
+        html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}" data-run-id="{rid}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
         if stats and "peak_views" in stats:
@@ -176,8 +203,8 @@ def panel(c,token,options):
         if plan:
             html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
         if scenes:
-            scene_labels={"quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
-            html+='<div class="scene-grid">'+''.join(f'<div class="scene-tile"><small>SAHNE {n:02d} · 5 sn</small><b>{escape(scene_labels.get(st,st))}</b><span>{format(cost.normalize(),"f") if cost is not None else "—"} kredi</span></div>' for _,n,st,cost,fresh in scenes)+'</div>'
+            metadata={row[0]:row[1:] for row in c.execute("SELECT id,reserved_at,production_started_at,production_finished_at,CASE WHEN engine='higgsfield' THEN provider_model ELSE engine END,error,prompt FROM generations WHERE studio_run_id=%s",(rid,)).fetchall()}
+            html+=scene_gallery(scenes,metadata)
         def form(action,label,extra=""):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
         if state in ("quotes","local_review") and len(scenes)==4 and cloud_mode():
@@ -197,17 +224,15 @@ def panel(c,token,options):
             html+='<p><b>Premium beklemede:</b> En az bir 100 bin izlenmeli araştırma örneği gerekli. İlgili örneklerin gerçekten aynı formatta olduğunu siz de kontrol edin. Yerel önizleme serbest.</p>'
         if state=="quotes" and not mac_motion and (not cloud_mode() or os.getenv("HIGGSFIELD_BRIDGE_ENABLED")=="true") and evidence and len(scenes)==4 and all(st=="quoted" and cost is not None for _,n,st,cost,fresh in scenes):
             total=sum(x[3] for x in scenes)
-            html+=f'<p><b>4 sahne · 20 saniye · toplam {total} kredi</b></p>'
+            html+=f'<p><b>4 sahne · 20 saniye · toplam {credit_text(total)} kredi</b></p>'
             if all(x[4] for x in scenes):
-                extra=f'<input type="hidden" name="quoted_total" value="{total}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {total} krediyi onaylıyorum</label>'
+                extra=f'<input type="hidden" name="quoted_total" value="{total}"><label><input type="checkbox" name="reviewed" value="yes" required> Bu dört sahneyi ve toplam {credit_text(total)} krediyi onaylıyorum</label>'
                 if ud+total>day or um+total>month:
                     nd=max(day,math.ceil(ud+total));nm=max(month,nd,math.ceil(um+total))
                     extra+=f'<input type="hidden" name="approved_day" value="{nd}"><input type="hidden" name="approved_month" value="{nm}"><label><input type="checkbox" name="raise_budget" value="yes" required> Bu üretim için günlük limiti {nd}, aylık limiti {nm} krediye yükseltmeyi onaylıyorum</label>'
                 html+=form("approve","Video üretimini onayla",extra)
             else:html+=form("requote","Fiyatları yenile")
         if state=="montage_review":
-            for gid,n,st,cost,fresh in scenes:
-                if st=="downloaded":html+=f'<video controls preload="none" width="180" src="/studio/clip/{gid}"></video>'
             extra='<label><input type="checkbox" name="reviewed" value="yes" required> Sahneleri kontrol ettim; montajı onaylıyorum</label>'
             if os.getenv("OPENAI_EDIT_API_KEY"):extra+='<label><input type="checkbox" name="ai_edit" value="yes"> AI kare analizi ve akıllı kesme (OpenAI API ayrıca ücretlenebilir)</label>'
             html+=form("montage","Montajı başlat",extra)
@@ -217,6 +242,9 @@ def panel(c,token,options):
             html+=f'<video controls preload="metadata" width="300" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
             if os.getenv("YOUTUBE_BRIDGE_ENABLED","false")!="true" and (mac_motion or cloud_mode()):html+='<p>YouTube bağlantısı kapalı. Demoyu indirip izleyebilirsiniz.</p>'
             else:html+=form("upload","YouTube’a gizli yükle",'<div class="quality-review"><b>Yayın öncesi kalite kontrolü</b><label><input type="checkbox" name="hook_ok" value="yes" required> İlk saniyede dikkat çekiyor; sonu tatmin edici</label><label><input type="checkbox" name="visual_ok" value="yes" required> Görseller, karakterler ve hareketler tutarlı</label><label><input type="checkbox" name="audio_ok" value="yes" required> Ses, anlatım ve süre uyumlu</label><label><input type="checkbox" name="reviewed" value="yes" required> Son videoyu izledim; özgünlüğü, hakları ve hedef kitleyi kontrol ettim</label></div>')
+        if render and state in ("rejected","failed"):
+            ready=c.execute("SELECT 1 FROM renders WHERE id=%s AND status IN ('ready','approved')",(render,)).fetchone()
+            if ready:html+=f'<p><b>Arşivdeki montaj</b></p><video controls playsinline preload="none" width="220" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
         if state=="uploaded" and render:
             html+=f'<video controls preload="none" width="220" src="/renders/{render}/video?inline=true"></video><p><a href="/renders/{render}/video">MP4 indir</a></p>'
         if state=="uploaded" and pub:
@@ -231,12 +259,14 @@ def panel(c,token,options):
             if eligible:
                 html+=form("remake_cloud","Higgsfield ile yeniden hazırla",'<small>Yeni araştırma ve fiyat teklifi; onay olmadan kredi harcanmaz. Eski dosyalar korunur.</small>')
         if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
+        has_video=any(st=="downloaded" for _,_,st,_,_ in scenes) or bool(render and state in ("preview","uploaded"))
+        html=html.replace("data-run-id=",f'data-has-video="{str(has_video).lower()}" data-run-id=',1)
         cards.append(html+"</article>")
     bridge=os.getenv("HIGGSFIELD_BRIDGE_ENABLED","false").lower()=="true"
     return f"""<div class="studio-intro"><h2>İçerik stüdyosu</h2><p>Kanalı seçin, üretimi başlatın. Araştırma ve ajanlar otomatik çalışır; kararlar size aittir.</p></div>
 <form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
 {engine_status}
-<div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
+<div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="videos" aria-pressed="false">Videolar <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
 <div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
 
 def register(app,auth,check):
@@ -313,12 +343,12 @@ def register(app,auth,check):
             c.execute("UPDATE studio_runs SET render_id=%s,status='rendering',updated_at=now() WHERE id=%s",(render,rid))
         return redirect()
     @app.get("/studio/clip/{gid}")
-    def clip(gid:str,expected:str=Depends(auth)):
+    def clip(gid:str,download:bool=False,expected:str=Depends(auth)):
         from fastapi.responses import FileResponse
         if not re.fullmatch(r"[a-f0-9]{32}",gid):raise HTTPException(404)
         with psycopg.connect() as c:
             if not c.execute("SELECT 1 FROM generations WHERE id=%s AND status='downloaded' AND studio_run_id IS NOT NULL",(gid,)).fetchone():raise HTTPException(404)
-        return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4")
+        return FileResponse(inside("generated/"+gid+".mp4",{".mp4"}),media_type="video/mp4",filename=gid+".mp4" if download else None)
     @app.post("/studio/{rid}/upload")
     def upload(rid:str,reviewed:str=Form(""),hook_ok:str=Form(""),visual_ok:str=Form(""),audio_ok:str=Form(""),token:str=Form(...),expected:str=Depends(auth)):
         check(token,expected)
