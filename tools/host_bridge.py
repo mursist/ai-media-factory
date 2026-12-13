@@ -85,7 +85,7 @@ def download(url,rid):
 
 def process(j):
     rid=j["id"];action=j["action"];data={"id":rid,"action":action}
-    params=["seedance_2_5","--prompt",j["prompt"],"--duration",str(j["duration"]),"--aspect_ratio","9:16"]
+    params=["seedance_2_5","--mode","t2v","--resolution","720p","--prompt",j["prompt"],"--duration",str(j["duration"]),"--aspect_ratio","9:16"]
     try:
         if action=="quoting":
             data.update(result="quoted",cost=str(cost(cli("generate","cost",*params))))
