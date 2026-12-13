@@ -17,6 +17,7 @@ def migrate(c):
       cost NUMERIC(12,3), reserved_at TIMESTAMPTZ, job_id TEXT, error TEXT,
       created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS provider_model TEXT NOT NULL DEFAULT 'seedance_2_5'")
+    c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS continuity BOOLEAN NOT NULL DEFAULT false")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS production_started_at TIMESTAMPTZ")
     c.execute("ALTER TABLE generations ADD COLUMN IF NOT EXISTS production_finished_at TIMESTAMPTZ")
     # Native studio migration replaces the legacy index with per-run scene uniqueness.
@@ -91,18 +92,18 @@ def register(app,auth,check):
             c.execute("UPDATE generations SET status='submitted',updated_at=now() WHERE status='polling' AND updated_at<now()-interval '5 minutes'")
             cloud=os.getenv("AF_LOCAL_BACKEND")=="cloud"
             inflight=c.execute("SELECT count(*) FROM generations WHERE status IN ('submitting','submitted','polling')").fetchone()[0] if cloud else 0
-            row=c.execute("""SELECT id,prompt,duration,status,cost,job_id,provider_model FROM generations
+            row=c.execute("""SELECT id,prompt,duration,status,cost,job_id,provider_model,CASE WHEN continuity AND scene_no>1 THEN (SELECT prev.id FROM generations prev WHERE prev.studio_run_id=generations.studio_run_id AND prev.scene_no=generations.scene_no-1 AND prev.status='downloaded') END FROM generations
               WHERE (status='quote_queued' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='quotes'))) OR (status='submitted' AND updated_at<now()-interval '20 seconds')
-              OR (status='approved' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='generating')) AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=generations.studio_run_id AND bad.status IN ('failed','unknown','cancelled')) AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
+              OR (status='approved' AND (studio_run_id IS NULL OR EXISTS(SELECT 1 FROM studio_runs s WHERE s.id=studio_run_id AND s.status='generating')) AND NOT EXISTS(SELECT 1 FROM generations bad WHERE bad.studio_run_id=generations.studio_run_id AND bad.status IN ('failed','unknown','cancelled')) AND (NOT continuity OR scene_no=1 OR EXISTS(SELECT 1 FROM generations prev WHERE prev.studio_run_id=generations.studio_run_id AND prev.scene_no=generations.scene_no-1 AND prev.status='downloaded')) AND NOT %s AND (reserved_at AT TIME ZONE 'Europe/Istanbul')::date=(now() AT TIME ZONE 'Europe/Istanbul')::date AND updated_at>now()-interval '30 minutes')
               ORDER BY CASE WHEN %s AND status='approved' THEN -1 WHEN status='submitted' THEN 0 WHEN status='quote_queued' THEN 1 ELSE 2 END,updated_at FOR UPDATE SKIP LOCKED LIMIT 1""",(paused or (cloud and inflight>=2),cloud)).fetchone()
             if not row:return {"job":None}
-            rid,prompt,duration,state,cost,jid,model=row
+            rid,prompt,duration,state,cost,jid,model,previous=row
             if state=="approved":
                 ud,um=usage(c)
                 if ud>d or um>m:return {"job":None}
             new={"quote_queued":"quoting","approved":"submitting","submitted":"polling"}[state]
             c.execute("UPDATE generations SET status=%s,production_started_at=CASE WHEN %s=\'submitting\' THEN coalesce(production_started_at,now()) ELSE production_started_at END,updated_at=now() WHERE id=%s",(new,new,rid))
-        return {"job":{"id":rid,"prompt":prompt,"duration":duration,"action":new,"cost":str(cost) if cost is not None else None,"job_id":jid,"model":model}}
+        return {"job":{"id":rid,"prompt":prompt,"duration":duration,"action":new,"cost":str(cost) if cost is not None else None,"job_id":jid,"model":model,"previous_scene":previous}}
     @app.post("/bridge/report")
     def report(data:dict=Body(...),expected:str=Depends(auth)):
         check(str(data.get("token","")),expected)
