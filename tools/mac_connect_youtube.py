@@ -13,6 +13,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--client",required=True)
     p.add_argument("--channel",help="Connect only this exact channel name; omit for all four")
+    p.add_argument("--publish",action="store_true",help="Request additional video-update permission for separately approved public release")
     a=p.parse_args()
     if sys.platform!="darwin":raise SystemExit("macOS only")
     client=Path(a.client).expanduser().resolve(strict=True)
@@ -30,10 +31,13 @@ def main():
         rows=[row for row in rows if row[1].casefold()==a.channel.casefold()]
         if len(rows)!=1:raise SystemExit("Unknown channel name")
     folder=ROOT/"secrets"/"youtube";folder.mkdir(parents=True,exist_ok=True)
+    scopes=SCOPES+["https://www.googleapis.com/auth/youtube.force-ssl"] if a.publish else SCOPES
+    if a.publish:print("Additional video-update permission requested. No video will be published by this tool.")
     for pk,name,old_id in rows:
         print("Select this channel in the Google browser window:",name)
-        creds=InstalledAppFlow.from_client_secrets_file(str(client),SCOPES).run_local_server(port=0,access_type="offline",prompt="consent")
+        creds=InstalledAppFlow.from_client_secrets_file(str(client),scopes).run_local_server(port=0,access_type="offline",prompt="consent")
         if not creds.refresh_token:raise SystemExit("Refresh token missing")
+        if a.publish and creds.granted_scopes is not None and "https://www.googleapis.com/auth/youtube.force-ssl" not in creds.granted_scopes:raise SystemExit("Public update permission was not granted")
         yt=build("youtube","v3",credentials=creds,cache_discovery=False)
         items=yt.channels().list(part="id,snippet",mine=True,maxResults=50).execute().get("items",[])
         if len(items)!=1:raise SystemExit("Expected a single authorized channel")
@@ -46,6 +50,7 @@ def main():
             c.execute("UPDATE channels SET external_channel_id=%s WHERE id=%s",(cid,pk))
         print("Verified:",name)
     updates={"YOUTUBE_BRIDGE_ENABLED":"true","YOUTUBE_TOKEN_DIR":folder.as_posix()}
+    if a.publish:updates["YOUTUBE_PUBLIC_ENABLED"]="true"
     env=ROOT/".env"
     lines=[l for l in env.read_text(encoding="utf-8-sig").splitlines() if l.split("=",1)[0] not in updates]
     lines.extend(k+"="+v for k,v in updates.items())
