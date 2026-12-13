@@ -47,10 +47,16 @@ def plan_from_text(raw):
     if len(narration.split())>36:raise ValueError("Narration too long")
     return {"title":title,"description":description,"potential":rationale,"narration":narration,"scenes":clean}
 
+NICHE_QUERIES={
+    "@WildHavenBuilds":["forest cabin build shorts","off grid cabin transformation shorts"],
+    "@TinyForgeWorlds":["tiny workers giant objects shorts","miniature factory satisfying transformation shorts"],
+    "@LittleTaleCinema":["emotional short film twist ending","heartwarming animated short story"],
+    "@PebbleAndPipKids":["animal cartoon learn colors short","preschool educational animal animation"]
+}
 def potential(snapshot):
     videos=snapshot.get("videos",[])
     vals=[v["average_views_per_day"] for v in videos if isinstance(v.get("average_views_per_day"),(int,float))]
-    return {"sample":len(videos),"median_views_per_day":round(statistics.median(vals)) if vals else None,"retrieved_at":snapshot.get("retrieved_at"),"method":"Recent YouTube search sample; not a prediction or a probability of virality."}
+    return {"sample":len(videos),"median_views_per_day":round(statistics.median(vals)) if vals else None,"peak_views":max((v.get("views") or 0 for v in videos),default=0),"high_view_examples":sum((v.get("views") or 0)>=100000 for v in videos),"retrieved_at":snapshot.get("retrieved_at"),"method":"Recent YouTube search sample; not a prediction or a probability of virality."}
 
 def fail(c,rid,message):
     c.execute("UPDATE studio_runs SET status='failed',error=%s,updated_at=now() WHERE id=%s",(message,rid))
@@ -73,7 +79,7 @@ def tick(run_task):
         try:
             if state=="research_queued":
                 # Real search evidence; stop rather than fabricate on API failure.
-                snap=research(title)
+                snap=research(title,related=NICHE_QUERIES.get(profile.get("handle"),[]))
                 stats=potential(snap)
                 with psycopg.connect() as c:
                     c.execute("SELECT id FROM contents WHERE id=%s FOR UPDATE",(cid,))
@@ -126,6 +132,9 @@ def panel(c,token,options):
         html=f'<article class="studio-run"><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
+        if stats and "peak_views" in stats:
+            html+=f'<p>En yüksek örnek izlenmesi: {stats["peak_views"]:,} · 100 bin ve üzeri örnek: {stats["high_view_examples"]} · Bu sonuçlar kendi videomuzun izlenme tahmini değildir.</p>'
+            if not stats["high_view_examples"]:html+='<p><b>Talep kanıtı sınırlı:</b> Bu örneklemde 100 bin izlenmeye ulaşan video yok; ücretli üretim yerine yerel demo önerilir.</p>'
         if pid:
             done=c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s AND status='completed'",(pid,)).fetchone()[0]
             html+=f'<p>AI ajanları: {done}/8</p><progress max="8" value="{done}"></progress>'
@@ -139,6 +148,7 @@ def panel(c,token,options):
         def form(action,label,extra=""):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
         if state in ("quotes","local_review") and len(scenes)==4:
+            html+=form("refresh_research","Talebi daha geniş araştır")
             html+='<p><b>Yerel demo · 0 Higgsfield kredisi:</b> SDXL görselleri ve sinematik kamera hareketleri. Nesne animasyonu değildir; yayın kalitesi ayrıca incelenmeli.</p>'
             if os.getenv("LOCAL_ENGINE_ENABLED","false")=="true":
                 html+=form("local","Yerel demoyu üret · 0 kredi",'<label><input type="checkbox" name="reviewed" value="yes" required> Yerel önizleme üretimini onaylıyorum</label>')
@@ -324,4 +334,18 @@ def register(app,auth,check):
             if len(rows)!=4 or any(st!="local_planned" or reserved or job for st,reserved,job in rows):raise HTTPException(409,"Sahne durumu değişti")
             c.execute("UPDATE generations SET engine='higgsfield',status='quote_queued',cost=NULL,updated_at=now() WHERE studio_run_id=%s",(rid,))
             c.execute("UPDATE studio_runs SET status='quotes',updated_at=now() WHERE id=%s",(rid,))
+        return redirect()
+
+    @app.post("/studio/{rid}/refresh_research")
+    def refresh_research(rid:str,token:str=Form(...),expected:str=Depends(auth)):
+        check(token,expected)
+        with psycopg.connect() as c:
+            row=c.execute("SELECT s.status,x.title,ch.profile,s.potential FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id WHERE s.id=%s FOR UPDATE OF s",(rid,)).fetchone()
+            if not row or row[0] not in ("quotes","local_review"):raise HTTPException(409,"Üretim başlamadan araştırılabilir")
+            from datetime import datetime,timezone,timedelta
+            stats=row[3] or {}
+            if stats.get("peak_views") is not None and stats.get("retrieved_at") and datetime.fromisoformat(stats["retrieved_at"])>datetime.now(timezone.utc)-timedelta(hours=24):raise HTTPException(409,"Geniş araştırma son 24 saat içinde yapıldı")
+            snap=research(row[1],related=NICHE_QUERIES.get((row[2] or {}).get("handle"),[]))
+            c.execute("UPDATE studio_runs SET potential=%s::jsonb,updated_at=now() WHERE id=%s",(json.dumps(potential(snap)),rid))
+            c.execute("UPDATE contents SET research_snapshot=%s::jsonb WHERE id=(SELECT content_id FROM studio_runs WHERE id=%s)",(json.dumps(snap),rid))
         return redirect()
