@@ -20,6 +20,7 @@ def migrate(c):
       error TEXT, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now())""")
     c.execute("ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ")
     c.execute("ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS scheduled_day DATE")
+    c.execute("""CREATE TABLE IF NOT EXISTS studio_idea_attempts(channel_id BIGINT REFERENCES channels(id),run_day DATE,status TEXT NOT NULL,reason TEXT,PRIMARY KEY(channel_id,run_day))""")
     c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_auto BOOLEAN NOT NULL DEFAULT false")
     c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_daily INTEGER NOT NULL DEFAULT 1 CHECK(studio_daily BETWEEN 1 AND 2)")
     c.execute("ALTER TABLE factory_settings ADD COLUMN IF NOT EXISTS studio_auto_montage BOOLEAN NOT NULL DEFAULT false")
@@ -94,7 +95,50 @@ def schedule_studio(c):
         if selected and c.execute("INSERT INTO studio_runs(id,content_id,scheduled_day) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING RETURNING id",(uuid.uuid4().hex,selected[0],day)).fetchone():count+=1
     return count
 
+def replenish_studio(run_task):
+    """When the opted-in daily planner exhausts ideas, research and propose one new original title per channel/day."""
+    if not cloud_mode():return
+    with psycopg.connect() as c:
+        paused,enabled,limit=c.execute("SELECT paused,studio_auto,studio_daily FROM factory_settings WHERE id=1 FOR UPDATE").fetchone()
+        if paused or not enabled:return
+        day=c.execute("SELECT (now() AT TIME ZONE 'Europe/Istanbul')::date").fetchone()[0]
+        row=c.execute("""SELECT ch.id,ch.name,ch.language,ch.profile FROM channels ch WHERE ch.platform='YouTube' AND ch.profile<>'{}'::jsonb
+            AND NOT EXISTS(SELECT 1 FROM studio_idea_attempts a WHERE a.channel_id=ch.id AND a.run_day=%s)
+            AND NOT EXISTS(SELECT 1 FROM studio_runs s JOIN contents x ON x.id=s.content_id WHERE x.channel_id=ch.id AND s.status NOT IN ('failed','rejected','uploaded'))
+            AND (SELECT count(*) FROM studio_runs s JOIN contents x ON x.id=s.content_id WHERE x.channel_id=ch.id AND (s.created_at AT TIME ZONE 'Europe/Istanbul')::date=%s)<%s
+            AND NOT EXISTS(SELECT 1 FROM contents x WHERE x.channel_id=ch.id AND x.stage='Fikir' AND NOT EXISTS(SELECT 1 FROM studio_runs s WHERE s.content_id=x.id) AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.content_id=x.id) AND NOT EXISTS(SELECT 1 FROM generations g WHERE g.content_id=x.id))
+            ORDER BY ch.id LIMIT 1""",(day,day,limit)).fetchone()
+        if not row:return
+        chid,name,language,profile=row
+        if not c.execute("INSERT INTO studio_idea_attempts(channel_id,run_day,status) VALUES (%s,%s,'running') ON CONFLICT DO NOTHING RETURNING channel_id",(chid,day)).fetchone():return
+        previous=[x[0] for x in c.execute("SELECT title FROM contents WHERE channel_id=%s ORDER BY id DESC LIMIT 30",(chid,)).fetchall()]
+    status="failed";reason="No new verified idea"
+    try:
+        queries=NICHE_QUERIES.get(profile.get("handle"),[])
+        if not queries:raise ValueError("Missing channel niche")
+        snap=research(queries[0],related=queries[1:])
+        if not potential(snap)["high_view_examples"]:raise ValueError("Limited research evidence")
+        examples=[{"title":str(v.get("title",""))[:120],"views":v.get("views"),"daily":v.get("average_views_per_day")} for v in snap["videos"][:8]]
+        raw=run_task("IDEA",name,"YouTube",language,context={"evidence":examples,"previous_titles":previous},profile=profile)
+        result=json.loads(raw.strip())
+        title=result.get("title") if isinstance(result,dict) else None
+        if not isinstance(title,str) or not 12<=len(title.strip())<=100 or not title.isascii() or any(ord(x)<32 for x in title):raise ValueError("Invalid idea title")
+        title=title.strip()
+        norm=lambda x:re.sub(r"[^a-z0-9]+","",x.casefold())
+        if norm(title) in {norm(x) for x in previous+[v["title"] for v in examples]}:raise ValueError("Repeated title")
+        snap["factory_idea_research"]=True
+        with psycopg.connect() as c:
+            c.execute("SELECT id FROM channels WHERE id=%s FOR UPDATE",(chid,))
+            if c.execute("SELECT 1 FROM contents WHERE channel_id=%s AND lower(title)=lower(%s)",(chid,title)).fetchone():raise ValueError("Repeated title")
+            c.execute("INSERT INTO contents(title,platform,channel_id,research_snapshot) VALUES (%s,'YouTube',%s,%s::jsonb)",(title,chid,json.dumps(snap,ensure_ascii=False)))
+        status="ready";reason=None
+    except Exception as exc:
+        reason=type(exc).__name__
+    with psycopg.connect() as c:
+        c.execute("UPDATE studio_idea_attempts SET status=%s,reason=%s WHERE channel_id=%s AND run_day=%s",(status,reason,chid,day))
+
 def tick(run_task):
+    replenish_studio(run_task)
     # External requests outside database transaction; interrupted read-only work can be restarted.
     with psycopg.connect() as c:
         c.execute("UPDATE studio_runs SET status='research_queued' WHERE status='researching' AND updated_at<now()-interval '10 minutes'")
@@ -111,7 +155,13 @@ def tick(run_task):
         try:
             if state=="research_queued":
                 # Real search evidence; stop rather than fabricate on API failure.
-                snap=research(title,related=NICHE_QUERIES.get(profile.get("handle"),[]))
+                snap=None
+                if isinstance(snapshot,dict) and snapshot.get("factory_idea_research"):
+                    from datetime import datetime,timezone,timedelta
+                    try:
+                        if datetime.now(timezone.utc)-datetime.fromisoformat(snapshot["retrieved_at"])<timedelta(hours=24):snap=snapshot
+                    except (KeyError,ValueError,TypeError):pass
+                if snap is None:snap=research(title,related=NICHE_QUERIES.get(profile.get("handle"),[]))
                 stats=potential(snap)
                 with psycopg.connect() as c:
                     c.execute("SELECT id FROM contents WHERE id=%s FOR UPDATE",(cid,))
@@ -346,7 +396,7 @@ def panel(c,token,options):
 <form class="quick-start" method="post" action="/studio/start"><input type="hidden" name="token" value="{token}"><input type="hidden" name="content_id" value="0"><label>Kanal <select name="channel_id" id="studio-channel">{channel_choices}</select></label><button>Otomatik üretimi başlat</button></form>
 <form class="batch-start" method="post" action="/studio/batch"><input type="hidden" name="token" value="{token}"><button>Her kanaldan 1 taslak hazırla</button><small>Boş kanallar için araştırma ve fiyat kuyruğu; ücretli üretim başlatılmaz.</small></form>
 {engine_status}
-<details><summary>Günlük otomasyon ve montaj</summary><form method="post" action="/studio/settings"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="auto" value="yes" {'checked' if auto else ''}> Her gün kullanılmamış fikirlerden otomatik taslak hazırla (Groq ve YouTube kota tüketir)</label><label>Kanal başına günlük taslak üst sınırı <select name="daily"><option value="1" {'selected' if daily==1 else ''}>1</option><option value="2" {'selected' if daily==2 else ''}>2</option></select></label><label><input type="checkbox" name="auto_montage" value="yes" {'checked' if auto_montage else ''}> Sahneler hazır olunca ücretsiz teknik montajı otomatik başlat</label><button>Otomasyon ayarlarını kaydet</button></form><p>Kalan fikir havuzu: {unused}. Ücretli video ve yayın her zaman ayrı onay ister. Bilgisayar ve fabrika çalışırken geçerlidir.</p></details>
+<details><summary>Günlük otomasyon ve montaj</summary><form method="post" action="/studio/settings"><input type="hidden" name="token" value="{token}"><label><input type="checkbox" name="auto" value="yes" {'checked' if auto else ''}> Her gün kullanılmamış fikirlerden otomatik taslak hazırla (Groq ve YouTube kota tüketir)</label><label>Kanal başına günlük taslak üst sınırı <select name="daily"><option value="1" {'selected' if daily==1 else ''}>1</option><option value="2" {'selected' if daily==2 else ''}>2</option></select></label><label><input type="checkbox" name="auto_montage" value="yes" {'checked' if auto_montage else ''}> Sahneler hazır olunca ücretsiz teknik montajı otomatik başlat</label><button>Otomasyon ayarlarını kaydet</button></form><p>Kalan fikir havuzu: {unused}. Otomatik mod havuz bittiğinde kanal başına günde bir yeni fikir araştırır. Ücretli video ve yayın her zaman ayrı onay ister. Bilgisayar ve fabrika çalışırken geçerlidir.</p></details>
 <div class="studio-tabs" id="studio-tabs" role="group" aria-label="Üretim durum filtresi"><button type="button" data-run-filter="all" aria-pressed="true">Tümü <span></span></button><button type="button" data-run-filter="active" aria-pressed="false">Üretiliyor <span></span></button><button type="button" data-run-filter="approval" aria-pressed="false">Onay bekleyenler <span></span></button><button type="button" data-run-filter="finished" aria-pressed="false">Tamamlananlar <span></span></button><button type="button" data-run-filter="attention" aria-pressed="false">Hata / kontrol <span></span></button><button type="button" data-run-filter="videos" aria-pressed="false">Videolar <span></span></button><button type="button" data-run-filter="archive" aria-pressed="false">Arşiv <span></span></button></div>
 <div id="studio-runs">{''.join(cards)}</div><p id="studio-empty" hidden>Bu filtrede içerik yok.</p><small>En fazla 100 son kayıt; devam edenler öncelikli. Yerel kredi rezervi: bugün {ud}/{day}, ay {um}/{month}. Tüm kanallar seçeneği sıradaki tek fikri dengeli seçer.</small>"""
 
