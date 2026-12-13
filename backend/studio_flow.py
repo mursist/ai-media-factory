@@ -128,7 +128,7 @@ def panel(c,token,options):
             done=c.execute("SELECT count(*) FROM jobs WHERE pipeline_id=%s AND status='completed'",(pid,)).fetchone()[0]
             html+=f'<p>AI ajanları: {done}/8</p><progress max="8" value="{done}"></progress>'
             failures=c.execute("SELECT agent,result FROM jobs WHERE pipeline_id=%s AND status=\'failed\'",(pid,)).fetchall()
-            for agent,result in failures:html+=f\'<p class="flow-error">{escape(agent)}: {escape(result or "Hata")}</p>\'
+            for agent,result in failures:html+=f'<p class="flow-error">{escape(agent)}: {escape(result or "Hata")}</p>'
         scenes=c.execute("SELECT id,scene_no,status,cost,updated_at>now()-interval '30 minutes' FROM generations WHERE studio_run_id=%s ORDER BY scene_no",(rid,)).fetchall()
         if plan:
             html+=f'<details><summary>İçerik potansiyeli ve senaryo</summary><p>{escape(plan["potential"])}</p><p>{escape(plan["title"])}</p><p>{escape(plan["description"])}</p><p>{escape(plan["narration"])}</p>'+''.join(f'<p><b>Sahne {n} · 5 sn</b> {escape(v["prompt"])}</p>' for n,v in enumerate(plan["scenes"],1))+'</details>'
