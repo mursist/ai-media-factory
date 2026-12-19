@@ -12,6 +12,7 @@ import planner
 import studio_ui
 import studio_flow
 import command_center
+import flow_handoff
 import re
 from portfolio import seed
 from office import render as render_office, CSS as OFFICE_CSS
@@ -275,6 +276,7 @@ generation_center.register(app,auth,check)
 studio_flow.register(app,auth,check)
 publication_center.register(app,auth,check)
 command_center.register(app,auth,AGENTS)
+flow_handoff.register(app,auth,check)
 
 
 @app.post("/planner")
