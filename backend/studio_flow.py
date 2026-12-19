@@ -279,10 +279,13 @@ def panel(c,token,options):
         local_ready=False
         engine_tag="Higgsfield / Wan 3.0 · 720p"
         engine_label="Fiyat onayı gerekli · Yerel GPU kapalı" if os.getenv("HIGGSFIELD_BRIDGE_ENABLED")=="true" else "Higgsfield bağlantısı bekleniyor · Yerel GPU kapalı"
+    if os.getenv("AF_FLOW_HANDOFF")=="true":
+        engine_tag="Google Flow · MP4 teslimi"
+        engine_label="Mevcut üyelik · elle sahne teslimi · ücretli API kapalı"
     engine_title="Bulut video motoru" if cloud_mode() else "Yerel üretim motoru"
     engine_status=f'<div class="engine-status" id="engine-status" role="status"><span class="engine-dot {"online" if local_ready else ""}"></span><div><b>{engine_title}</b><small>{engine_label}</small></div><span class="engine-tag">{engine_tag}</span></div>'
     for rid,title,state,pid,plan,stats,render,pub,error,channel_id,channel_name,archived in c.execute("SELECT s.id,x.title,s.status,s.pipeline_id,s.plan,s.potential,s.render_id,s.publication_id,s.error,x.channel_id,coalesce(ch.name,\'Kanal yok\'),s.archived_at FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id ORDER BY CASE WHEN s.status IN (\'uploaded\',\'rejected\') THEN 1 ELSE 0 END,s.created_at DESC LIMIT 100").fetchall():
-        category="archive" if archived or state=="rejected" else "approval" if state in ("quotes","local_review","montage_review","preview") else "finished" if state=="uploaded" else "attention" if state=="failed" else "active"
+        category="archive" if archived or state=="rejected" else "approval" if state in ("quotes","local_review","flow_waiting","montage_review","preview") else "finished" if state=="uploaded" else "attention" if state=="failed" else "active"
         html=f'<article class="studio-run" data-channel="{channel_id or 0}" data-category="{category}" data-run-id="{rid}"><div class="run-channel">{escape(channel_name)}</div><h3>{escape(title)}</h3><p><strong>{LABELS.get(state,state)}</strong> · {escape(error or "")}</p>{flow_steps(state)}'
         if stats:
             html+=f'<p>Araştırma: {stats["sample"]} örnek · günlük izlenme medyanı: {stats["median_views_per_day"] if stats["median_views_per_day"] is not None else "veri yok"} (tahmin değil)</p>'
@@ -417,7 +420,7 @@ def panel(c,token,options):
             eligible=c.execute("SELECT EXISTS(SELECT 1 FROM generations WHERE studio_run_id=%s AND engine='mac_wan') AND NOT EXISTS(SELECT 1 FROM generations WHERE studio_run_id=%s AND (engine<>'mac_wan' OR reserved_at IS NOT NULL OR job_id IS NOT NULL))",(rid,rid)).fetchone()[0]
             if eligible:
                 html+=form("remake_cloud","Higgsfield ile yeniden hazırla",'<small>Yeni araştırma ve fiyat teklifi; onay olmadan kredi harcanmaz. Eski dosyalar korunur.</small>')
-        if state in ("quotes","local_review","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
+        if state in ("quotes","local_review","flow_waiting","montage_review","preview"):html+=form("reject","Bu taslağı durdur")
         has_video=any(st=="downloaded" for _,_,st,_,_ in scenes) or bool(render and state in ("preview","uploaded")) or archived_video
         html=html.replace("data-run-id=",f'data-has-video="{str(has_video).lower()}" data-run-id=',1)
         cards.append(html+"</article>")
