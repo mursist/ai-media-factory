@@ -44,6 +44,11 @@ jobs:
               req=urllib.request.Request(base+path,data=data,headers={'Authorization':auth})
               return urllib.request.urlopen(req,timeout=10).read().decode()
           html=get()
+          hybrid=get('/command-center')
+          assert 'MURSIST' in hybrid and 'Canlı ajan ofisi' in hybrid
+          assert 'Pebble &amp; Pip Kids' in hybrid and 'Dört kanalı planla' in hybrid
+          assert 'action="/studio/batch"' in hybrid and 'name="token"' in hybrid
+          assert 'otomatik TL harcama engeli henüz yok' in hybrid
           assert 'class="office"' in html and 'Çaycı' in html
           assert 'id="studio-channel"' in html and 'name="channel_id"' in html
           assert 'id="advanced-settings"' in html and '<details id="advanced-settings" class="advanced-settings">' in html
