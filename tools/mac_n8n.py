@@ -30,7 +30,8 @@ def setup():
         if not shutil.which(exe):raise SystemExit(exe+" missing; restore the original Mac setup first.")
     token=cfg.get("AF_N8N_TOKEN") or secrets.token_hex(32)
     if len(token)<32:raise SystemExit("Existing automation token too short.")
-    updates={"AF_FLOW_HANDOFF":"true","AF_N8N_ENABLED":"true","AF_N8N_TOKEN":token,"HIGGSFIELD_BRIDGE_ENABLED":"false","LOCAL_ENGINE_ENABLED":"false","YOUTUBE_BRIDGE_ENABLED":"false","YOUTUBE_PUBLIC_ENABLED":"false"}
+    first=cfg.get("AF_FLOW_HANDOFF")!="true" or cfg.get("AF_N8N_ENABLED")!="true"
+    updates={"AF_FLOW_HANDOFF":"true","AF_N8N_ENABLED":"true","AF_N8N_TOKEN":token,"HIGGSFIELD_BRIDGE_ENABLED":"false","LOCAL_ENGINE_ENABLED":"false","YOUTUBE_BRIDGE_ENABLED":"false" if first else cfg.get("YOUTUBE_BRIDGE_ENABLED","false"),"YOUTUBE_PUBLIC_ENABLED":"false"}
     # Backup only if configuration actually changes. Owner-only directory outside repo.
     if any(cfg.get(k)!=v for k,v in updates.items()):
         backup=Path.home()/".mursist-studios"/"backups"
@@ -47,13 +48,13 @@ def setup():
         finally:tmp.unlink(missing_ok=True)
     # Keep scheduling and existing queue paused until the owner reviews the new mode.
     with psycopg.connect(host=cfg["PGHOST"],port=cfg.get("PGPORT","5432"),dbname=cfg["PGDATABASE"],user=cfg["PGUSER"],password=cfg["PGPASSWORD"],connect_timeout=5) as c:
-        if c.execute("SELECT to_regclass('factory_settings')").fetchone()[0]:
+        if first and c.execute("SELECT to_regclass('factory_settings')").fetchone()[0]:
             c.execute("UPDATE factory_settings SET paused=true,studio_auto=false,auto_drafts=false,studio_auto_montage=false WHERE id=1")
     run(COMPOSE+["up","-d"])
     print("n8n: http://localhost:5678 — create the local owner account once.")
     print("Factory: http://localhost:8000/command-center — existing login.")
     print("After owner setup, in a second terminal run: .venv/bin/python tools/mac_n8n.py connect")
-    print("No paid generation, private upload or public release enabled by setup.",flush=True)
+    print("Paid video API and public release disabled. Initial setup does not enable private upload.",flush=True)
     run([sys.executable,str(ROOT/"tools"/"mac_start.py")],env={**os.environ,"AF_KEEP_AWAKE":"1"})
 
 def connect():
