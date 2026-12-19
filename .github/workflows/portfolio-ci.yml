@@ -6,6 +6,7 @@ on:
       - 'backend/**'
       - 'compose.yaml'
       - 'tools/**'
+      - 'n8n/**'
       - '.github/workflows/portfolio-ci.yml'
 permissions:
   contents: read
@@ -222,6 +223,19 @@ jobs:
           job=json.loads(req('/bridge/claim',{'token':token}))['job']
           assert job and job['action']=='submitting' and re.fullmatch('[a-f0-9]{32}',job['previous_scene'])
           PY
+      - name: Verify Flow file validation and disabled scheduler
+        run: |
+          python3 - <<'PY'
+          import json,urllib.request,urllib.error
+          from pathlib import Path
+          wf=json.loads(Path('n8n/four-channel-planner.json').read_text())
+          assert wf['active'] is False and len(wf['nodes'])==3
+          req=urllib.request.Request('http://127.0.0.1:8000/automation/n8n/tick',data=b'',method='POST')
+          try:urllib.request.urlopen(req,timeout=10)
+          except urllib.error.HTTPError as e:assert e.code==403
+          else:raise AssertionError('Disabled scheduler accepted request')
+          PY
+          docker compose exec -T worker sh -c 'set -e; ffmpeg -nostdin -v error -f lavfi -i color=c=blue:s=240x426:r=24 -t 5 -c:v libx264 /tmp/flow-ci.mp4; python -c "from flow_handoff import verify_video; assert 4.5<=verify_video(\"/tmp/flow-ci.mp4\")<=12"'
       - name: Collect safe test logs
         if: failure()
         run: docker compose logs --no-color --tail=100
