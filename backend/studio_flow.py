@@ -144,7 +144,7 @@ def tick(run_task):
         c.execute("UPDATE studio_runs SET status='research_queued' WHERE status='researching' AND updated_at<now()-interval '10 minutes'")
         c.execute("UPDATE studio_runs SET status='drafts' WHERE status='planning' AND updated_at<now()-interval '10 minutes'")
         if c.execute("SELECT paused FROM factory_settings WHERE id=1").fetchone()[0]:return
-        schedule_studio(c)
+        if os.getenv("AF_N8N_ENABLED")!="true":schedule_studio(c)
         row=c.execute("""SELECT s.id,s.content_id,s.status,s.pipeline_id,x.title,x.platform,coalesce(ch.language,'English'),coalesce(ch.profile,'{}'::jsonb),x.research_snapshot
           FROM studio_runs s JOIN contents x ON x.id=s.content_id LEFT JOIN channels ch ON ch.id=x.channel_id
           WHERE s.status='research_queued' OR (s.status='drafts' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.pipeline_id=s.pipeline_id AND j.status IN ('queued','running')))
@@ -177,12 +177,13 @@ def tick(run_task):
                 context["youtube_research_snapshot"]=json.dumps(snapshot or {},ensure_ascii=False)[:4000]
                 plan=plan_from_text(run_task("DIRECTOR",title,platform,language,context=context,profile=profile))
                 with psycopg.connect() as c:
-                    local=os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
+                    flow=os.getenv("AF_FLOW_HANDOFF")=="true"
+                    local=not flow and os.getenv("LOCAL_ENGINE_ENABLED","false")=="true"
                     continuity=cloud_mode() and not local
                     if continuity and not plan.get("visual_bible"):raise ValueError("Shared visual identity missing")
                     for n,scene in enumerate(plan["scenes"],1):
-                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost,provider_model,continuity) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],local_engine.engine_name() if local else "higgsfield","local_planned" if local else "quote_queued",0 if local else None,"wan3_0" if cloud_mode() else "seedance_2_5",continuity))
-                    c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
+                        c.execute("INSERT INTO generations(id,content_id,studio_run_id,scene_no,prompt,duration,engine,status,cost,provider_model,continuity) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",(uuid.uuid4().hex,cid,rid,n,scene["prompt"],scene["duration"],"flow_import" if flow else local_engine.engine_name() if local else "higgsfield","flow_waiting" if flow else "local_planned" if local else "quote_queued",0 if local else None,"flow" if flow else "wan3_0" if cloud_mode() else "seedance_2_5",continuity and not flow))
+                    c.execute("UPDATE studio_runs SET status=%s,plan=%s::jsonb,updated_at=now() WHERE id=%s",("flow_waiting" if flow else "local_review" if local else "quotes",json.dumps(plan,ensure_ascii=False),rid))
         except Exception as exc:
             reason=type(exc).__name__
             if isinstance(exc,urllib.error.HTTPError):reason="HTTP "+str(exc.code)
@@ -219,9 +220,9 @@ def tick(run_task):
                 if st and st[0]=="private_uploaded":c.execute("UPDATE studio_runs SET status='uploaded',updated_at=now() WHERE id=%s",(rid,))
                 elif st and st[0] in ("failed","unknown"):fail(c,rid,"YouTube yüklemesi başarısız veya belirsiz; Studio'da kontrol edin.")
 
-LABELS={"local_review":"Yerel demo onayı","research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
+LABELS={"flow_waiting":"Google Flow sahneleri bekleniyor","local_review":"Yerel demo onayı","research_queued":"Araştırma sırada","researching":"Araştırılıyor","drafts":"8 ajan çalışıyor","planning":"Yönetmen sahneleri hazırlıyor","quotes":"Fiyatlar / üretim onayı","generating":"Sahneler üretiliyor","montage_review":"Montaj onayı bekliyor","rendering":"Montaj yapılıyor","preview":"Demo hazır · izleyin","uploading":"Gizli yükleniyor","uploaded":"Gizli yüklendi","failed":"Kontrol gerekiyor","rejected":"Reddedildi"}
 def flow_steps(state):
-    stages=[("Araştırma",("research_queued","researching")),("AI ajanları",("drafts",)),("Plan ve fiyat",("planning","quotes","local_review")),("Video",("generating",)),("Montaj",("montage_review","rendering")),("Demo",("preview",)),("YouTube",("uploading","uploaded"))]
+    stages=[("Araştırma",("research_queued","researching")),("AI ajanları",("drafts",)),("Plan ve fiyat",("planning","quotes","local_review")),("Video",("flow_waiting","generating")),("Montaj",("montage_review","rendering")),("Demo",("preview",)),("YouTube",("uploading","uploaded"))]
     current=next((i for i,(_,states) in enumerate(stages) if state in states),-1)
     return '<div class="flow-steps">'+''.join(f'<div class="flow-step {"done" if (current>=0 and i<current) or state=="uploaded" else "current" if i==current else ""}"><b>{"✓" if (current>=0 and i<current) or state=="uploaded" else str(i+1)}</b>{label}</div>' for i,(label,_) in enumerate(stages))+'</div>'
 
@@ -230,7 +231,7 @@ def credit_text(value):
 
 def scene_gallery(scenes,metadata):
     if not scenes:return ""
-    labels={"quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı · sırada","submitting":"Sağlayıcıya gönderiliyor","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
+    labels={"flow_waiting":"Flow MP4 bekliyor","quoted":"Fiyat hazır","quote_queued":"Fiyat sırada","quoting":"Fiyat alınıyor","local_planned":"Yerel taslak","local_queued":"Sırada","local_running":"GPU çalışıyor","downloaded":"Hazır","approved":"Onaylandı · sırada","submitting":"Sağlayıcıya gönderiliyor","submitted":"Üretiliyor","polling":"Kontrol ediliyor","failed":"Hata","unknown":"Kontrol gerekli","cancelled":"İptal"}
     done=sum(st=="downloaded" for _,_,st,_,_ in scenes)
     active=sum(st in ("submitting","submitted","polling","local_running") for _,_,st,_,_ in scenes)
     reserved=sum(cost for gid,_,_,cost,_ in scenes if cost is not None and metadata[gid][0] is not None)
@@ -311,6 +312,7 @@ def panel(c,token,options):
             html+=scene_gallery(scenes,metadata)
         def form(action,label,extra=""):
             return f'<form method="post" action="/studio/{rid}/{action}"><input type="hidden" name="token" value="{token}">{extra}<button>{label}</button></form>'
+        if state=="flow_waiting":html+='<p><a href="/flow-inbox">Google Flow sahne teslimi</a></p>'
         if state in ("quotes","local_review") and len(scenes)==4 and cloud_mode():
             html+=form("refresh_research","Talebi daha geniş araştır")
             html+='<p>Bulut üretimi: teklif ve açık onay olmadan kredi harcanmaz.</p>'
@@ -659,9 +661,9 @@ def register(app,auth,check):
         check(token,expected)
         with psycopg.connect() as c:
             row=c.execute("SELECT status FROM studio_runs WHERE id=%s FOR UPDATE",(rid,)).fetchone()
-            if not row or row[0] not in ("quotes","local_review","montage_review","preview"):raise HTTPException(409)
+            if not row or row[0] not in ("quotes","local_review","flow_waiting","montage_review","preview"):raise HTTPException(409)
             c.execute("UPDATE studio_runs SET status='rejected',updated_at=now() WHERE id=%s",(rid,))
-            c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','local_planned')",(rid,))
+            c.execute("UPDATE generations SET status='cancelled',reserved_at=NULL WHERE studio_run_id=%s AND status IN ('quote_queued','quoted','local_planned','flow_waiting')",(rid,))
         return redirect()
 
     @app.post("/studio/{rid}/archive")
