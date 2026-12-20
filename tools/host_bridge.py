@@ -16,6 +16,9 @@ def config():
     for line in (ROOT/".env").read_text(encoding="utf-8-sig").splitlines():
         if "=" in line and not line.lstrip().startswith("#"):
             k,v=line.split("=",1);d[k.strip()]=v.strip()
+    if d.get("AF_FLOW_HANDOFF")=="true" or os.getenv("AF_FLOW_HANDOFF")=="true":
+        d["HIGGSFIELD_BRIDGE_ENABLED"]="false"
+        d["YOUTUBE_PUBLIC_ENABLED"]="false"
     return d
 
 def call(path,data,form=False):

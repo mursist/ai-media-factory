@@ -33,6 +33,9 @@ def main():
     # Cloud rendering by default; never restart the rejected local video queue.
     env["AF_LOCAL_BACKEND"]="cloud"
     env["LOCAL_ENGINE_ENABLED"]="false"
+    if env.get("AF_FLOW_HANDOFF")=="true":
+        env["HIGGSFIELD_BRIDGE_ENABLED"]="false"
+        env["YOUTUBE_PUBLIC_ENABLED"]="false"
     env["HIGGSFIELD_BRIDGE_ENABLED"]=env.get("HIGGSFIELD_BRIDGE_ENABLED","false")
     env["YOUTUBE_BRIDGE_ENABLED"]=env.get("YOUTUBE_BRIDGE_ENABLED","false")
     with socket.socket() as probe:
