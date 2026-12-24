@@ -2,7 +2,7 @@
 Run with the OLD .venv from a script outside the old project directory.
 No old secrets or YouTube tokens are supplied to the new container.
 """
-import argparse, fcntl, json, os, shutil, socket, subprocess, sys, time, urllib.request
+import fcntl, json, os, shutil, socket, subprocess, sys, time, urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -42,11 +42,47 @@ def verify_health():
         try:
             with opener.open("http://127.0.0.1:3456/health",timeout=2) as r:
                 if r.status==200:
-                    print("New agent health:",json.load(r).get("status","OK"),flush=True)
-                    return
+                    health=json.load(r)
+                    if health.get("setupRequired") is True:
+                        print("New agent health: setup_required (no credentials)",flush=True)
+                        return
         except Exception:pass
         time.sleep(2)
     raise RuntimeError("New agent health check failed; old project is still in place. Check docker logs "+CONTAINER)
+def api(method,path,data=None,workspace=None):
+    headers={"Content-Type":"application/json"}
+    if workspace:headers["x-workspace-id"]=workspace
+    req=urllib.request.Request("http://127.0.0.1:3456"+path,headers=headers,method=method,data=json.dumps(data).encode() if data is not None else None)
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=30) as r:
+        result=json.load(r)
+    if not result.get("success"):raise RuntimeError("New agent rejected workspace setup")
+    return result
+
+def configure_channels(channels):
+    # Only editorial metadata is sent to the new app; OAuth IDs stay in private archive.
+    slugs={"WildHaven Builds":"wildhaven-builds","Pebble & Pip Kids":"pebble-pip-kids","Little Tale Cinema":"little-tale-cinema","Tiny Forge Worlds":"tiny-forge-worlds"}
+    if {x[0] for x in channels}!=set(slugs) or len(channels)!=4:raise RuntimeError("Unexpected channel portfolio; old project retained.")
+    ordered=sorted(channels,key=lambda x:x[0]!="WildHaven Builds")
+    for n,(name,_cid,lang,profile) in enumerate(ordered):
+        p=profile if isinstance(profile,dict) else {}
+        kids=name=="Pebble & Pip Kids"
+        desc=str(p.get("description") or name)
+        guardrails=p.get("guardrails") or []
+        if not isinstance(guardrails,list):guardrails=[]
+        audience="Children and families; made-for-kids review required" if kids else "General English-speaking audience"
+        editorial={"goal":desc[:500],"targetAudience":audience,"brandVoice":("Gentle, original, educational, no manipulative calls to action" if kids else "Original cinematic storytelling, clearly disclose fictional AI visuals when required"),"defaultStyle":"storytelling","visualStyle":str(p.get("style") or "")[:500],"timezone":"Europe/Istanbul","callToAction":""}
+        wid="default" if n==0 else slugs[name]
+        if n==0:
+            api("PUT","/api/profile",{**editorial,"channelName":name},workspace=wid)
+        else:
+            api("POST","/api/workspaces",{**editorial,"id":wid,"name":name,"isolatedCredentials":True,"approvalRequired":True,"automationPaused":True})
+        api("PUT","/api/settings",{"approval_required":True},workspace=wid)
+        api("POST","/api/workspaces/"+wid+"/automation/pause",{})
+    workspaces=api("GET","/api/workspaces").get("workspaces",[])
+    if {x.get("name") for x in workspaces}!=set(slugs) or len(workspaces)!=4:
+        raise RuntimeError("Workspace verification incomplete; old project retained.")
+    print("Four channel workspaces created and paused; no YouTube accounts connected.",flush=True)
+
 def retire():
     if sys.platform!="darwin":raise SystemExit("Mac only")
     os.umask(0o077)
@@ -103,7 +139,12 @@ def retire():
          "-v","mursist_yaa_data:/app/data","-v","mursist_yaa_config:/app/config",
          "-v","mursist_yaa_logs:/app/logs","-v","mursist_yaa_uploads:/app/uploads",
          IMAGE])
-    verify_health()
+    try:
+        verify_health()
+        configure_channels(channels)
+    except Exception:
+        subprocess.run(["docker","stop",CONTAINER],check=False)
+        raise
     # Move the complete retired tree (including untracked skills, media, .env and tokens)
     # only AFTER the new service is reachable. Old database is deliberately not dropped.
     target=archive/"ai-media-factory"
@@ -113,7 +154,7 @@ def retire():
     print("Database backup:",backup,flush=True)
     print("New setup: http://127.0.0.1:3456",flush=True)
     print("n8n retained but stopped. No old credentials imported; reconnect verified channels later.",flush=True)
-    print("No automatic production or publishing enabled; no paid API keys supplied.",flush=True)
+    print("Four workspaces paused; no automatic production or publishing enabled; no paid API keys supplied.",flush=True)
     print("Rollback: stop the new container and move the archived directory back to its original path.",flush=True)
     subprocess.run(["open","http://127.0.0.1:3456"],check=False)
 if __name__=="__main__":
